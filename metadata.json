@@ -1,0 +1,6 @@
+{
+  "name": "AETHELIOS — 3D Vertical Shooter",
+  "description": "ゼビウス風の現代的3D縦スクロールシューティングゲーム。キーボード操作、難易度選択、ボム機能、BGM・効果音に対応。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
