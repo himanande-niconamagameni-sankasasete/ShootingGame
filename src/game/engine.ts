@@ -53,12 +53,38 @@ import {
 } from './types';
 
 const HIGH_SCORE_TABLE_KEY = 'aethelios_high_scores_v3';
+const HIGH_SCORE_COOKIE_NAME = 'aethelios_high_scores_v3';
 const CUSTOM_SETTINGS_KEY = 'aethelios_custom_settings_v1';
 const CONTROL_MODE_KEY = 'aethelios_control_mode_v1';
 const GAMEPAD_CONFIG_KEY = 'aethelios_gamepad_config_v1';
 const STAGE_SELECTION_KEY = 'aethelios_stage_selection_v1';
 const TIME_ATTACK_KEY = 'aethelios_time_attack_v1';
 const RAPID_FIRE_KEY = 'aethelios_rapid_fire_v1';
+
+function readCookie(name: string): string | null {
+  try {
+    const prefix = `${name}=`;
+    const parts = document.cookie.split(';');
+    for (const raw of parts) {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith(prefix)) {
+        return decodeURIComponent(trimmed.slice(prefix.length));
+      }
+    }
+  } catch {
+    // ignore cookie restrictions
+  }
+  return null;
+}
+
+function writeCookie(name: string, value: string, maxAgeDays = 365): void {
+  try {
+    const maxAge = maxAgeDays * 24 * 60 * 60;
+    document.cookie = `${name}=${encodeURIComponent(value)}; max-age=${maxAge}; path=/; SameSite=Lax`;
+  } catch {
+    // ignore cookie restrictions
+  }
+}
 const NON_GAMEPAD_PATTERN =
   /tartarus|orbweaver|azeron|keypad|keyboard|mouse|tablet|wacom|pedal|wheel|steering|flight|throttle|hotas|macro|stream\s*deck|loupedeck|spacemouse|3dconnexion|vjoy|virtual|g13|nostromo|belkin/i;
 
@@ -104,6 +130,10 @@ interface GroundEnemy {
   group: THREE.Group;
   tower?: THREE.Mesh; // only for obelisk
   riser?: THREE.Group; // only for buried turret
+  turretPivot?: THREE.Group; // only for tank
+  aimedOnPlayer?: boolean; // only for tank
+  burstRemaining?: number; // only for tank rapid-fire burst
+  burstTimer?: number; // only for tank rapid-fire burst
   hatchMat?: THREE.MeshBasicMaterial; // only for buried turret
   revealed?: boolean;
   revealProgress?: number;
@@ -143,6 +173,7 @@ interface EnemyBullet {
   y: number;
   z: number;
   vx: number;
+  vy: number;
   vz: number;
   radius: number;
 }
@@ -267,6 +298,9 @@ export class XeviousEngine {
   private controlMode: ControlMode = 'keyboard';
   private testMode = false;
   private gamepadSettingsOpen = false;
+  private menuModalOpen = false;
+  private userChoseControlMode = false;
+  private autoSwitchedToGamepad = false;
   private gamepadConnected = false;
   private gamepadConfig: GamepadConfig = {
     deadzone: DEFAULT_GAMEPAD_CONFIG.deadzone,
@@ -311,6 +345,7 @@ export class XeviousEngine {
 
   private score = 0;
   private highScore = 0;
+  private previousHighScoreAtStart: number | null = null;
   private highScores: HighScoreTable = { ...EMPTY_HIGH_SCORE_TABLE };
   private rawScoreForLife = 0;
   private nextExtraLifeScore = 20000;
@@ -359,6 +394,7 @@ export class XeviousEngine {
   private buriedSpawnTimer = 4.6;
   private bonusGroundTimer = 6.5;
   private slabSpawnTimer = 7.5;
+  private missedRadarCount = 0;
   private attractTime = 0;
 
   // Floating popups
@@ -379,7 +415,8 @@ export class XeviousEngine {
     this.callbacks = callbacks;
 
     try {
-      const savedTable = window.localStorage.getItem(HIGH_SCORE_TABLE_KEY);
+      const cookieTable = readCookie(HIGH_SCORE_COOKIE_NAME);
+      const savedTable = cookieTable ?? window.localStorage.getItem(HIGH_SCORE_TABLE_KEY);
       if (savedTable) {
         const p = JSON.parse(savedTable) as Partial<HighScoreTable>;
         const cleanNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
@@ -390,6 +427,9 @@ export class XeviousEngine {
           custom: cleanNum(p.custom),
           timeattack3m: cleanNum(p.timeattack3m),
         };
+        if (!cookieTable) {
+          writeCookie(HIGH_SCORE_COOKIE_NAME, JSON.stringify(this.highScores), 365);
+        }
       }
       const savedCustom = window.localStorage.getItem(CUSTOM_SETTINGS_KEY);
       if (savedCustom) {
@@ -452,6 +492,13 @@ export class XeviousEngine {
     this.isSoftwareGl = detectSoftwareGl();
     const initOk = this.initThree();
     if (!initOk) return;
+
+    // Auto-switch to gamepad mode if a controller is already connected at startup
+    if (this.getActiveGamepad() !== null) {
+      this.gamepadConnected = true;
+      this.controlMode = 'gamepad';
+      this.autoSwitchedToGamepad = true;
+    }
 
     this.bindEvents();
     this.emitHud(true);
@@ -551,8 +598,10 @@ export class XeviousEngine {
     this.eBulletGeo = new THREE.SphereGeometry(0.28, 10, 8);
     this.eBulletMat = new THREE.MeshBasicMaterial({
       color: 0xf43f5e,
+      transparent: true,
+      opacity: 0.72,
     });
-    this.eBulletCoreGeo = new THREE.SphereGeometry(0.16, 8, 6);
+    this.eBulletCoreGeo = new THREE.SphereGeometry(0.17, 8, 6);
     this.eBulletCoreMat = new THREE.MeshBasicMaterial({
       color: 0xfff1f2,
     });
@@ -1377,11 +1426,16 @@ export class XeviousEngine {
   }
 
   public toggleStageSelection(key: StagePoolKey): void {
+    this.setStageSelectionKey(key, !this.stageSelection[key]);
+  }
+
+  public setStageSelectionKey(key: StagePoolKey, checked: boolean): void {
+    if (this.stageSelection[key] === checked) return;
     this.sound.unlock();
     this.sound.playUiSelect();
     this.stageSelection = {
       ...this.stageSelection,
-      [key]: !this.stageSelection[key],
+      [key]: checked,
     };
     this.saveStageSelection();
     this.emitHud(true);
@@ -1434,6 +1488,7 @@ export class XeviousEngine {
   public setControlMode(mode: ControlMode): void {
     this.sound.unlock();
     this.sound.playUiSelect();
+    this.userChoseControlMode = true;
     this.controlMode = mode;
     try {
       window.localStorage.setItem(CONTROL_MODE_KEY, mode);
@@ -1441,6 +1496,16 @@ export class XeviousEngine {
       // ignore storage restrictions
     }
     this.emitHud(true);
+  }
+
+  public setMenuModalOpen(open: boolean): void {
+    this.menuModalOpen = open;
+    if (open) {
+      this.prevGpStart = true;
+    } else {
+      const gp = this.getActiveGamepad();
+      this.prevGpStart = Boolean(gp?.buttons[this.gamepadConfig.mapping.pause]?.pressed);
+    }
   }
 
   public setGamepadSettingsOpen(open: boolean): void {
@@ -1625,6 +1690,11 @@ export class XeviousEngine {
     this.clearDynamicEntities();
     this.score = 0;
     this.rawScoreForLife = 0;
+    this.previousHighScoreAtStart = this.timeAttackEnabled
+      ? this.timeAttackMinutes === 3
+        ? this.highScores.timeattack3m
+        : null
+      : this.highScores[this.difficultyId];
     this.highScore = this.getActiveModeHighScore();
     this.lives = this.diff.lives;
     this.bombs = isTestMode ? 9 : this.diff.bombs;
@@ -1652,6 +1722,7 @@ export class XeviousEngine {
     this.buriedSpawnTimer = 3.6;
     this.bonusGroundTimer = 6.0;
     this.slabSpawnTimer = 5.5;
+    this.missedRadarCount = 0;
 
     this.lastStageKey = '';
     this.applyAreaAtmosphere(1);
@@ -1688,6 +1759,7 @@ export class XeviousEngine {
     this.sound.stopBgm();
     this.testMode = false;
     this.gameOverReason = 'lives';
+    this.missedRadarCount = 0;
     this.clearDynamicEntities();
     this.phase = 'title';
     this.playerRig.group.visible = true;
@@ -1698,21 +1770,37 @@ export class XeviousEngine {
   }
 
   public toggleMute(): void {
+    this.setSoundMuted(!this.sound.isMuted());
+  }
+
+  public setSoundMuted(muted: boolean): void {
     this.sound.unlock();
-    this.sound.toggleMute();
+    if (this.sound.isMuted() === muted) return;
+    this.sound.setMuted(muted);
+    if (!muted) this.sound.playUiSelect();
     this.emitHud(true);
   }
 
   public toggleRapidFire(): void {
+    this.setRapidFire(!this.rapidFire);
+  }
+
+  public setRapidFire(enabled: boolean): void {
+    if (this.rapidFire === enabled) return;
     this.sound.unlock();
     this.sound.playUiSelect();
-    this.rapidFire = !this.rapidFire;
+    this.rapidFire = enabled;
     try {
       window.localStorage.setItem(RAPID_FIRE_KEY, String(this.rapidFire));
     } catch {
       // ignore storage errors
     }
     this.emitHud(true);
+  }
+
+  public playMenuNavSound(): void {
+    this.sound.unlock();
+    this.sound.playUiSelect();
   }
 
   public triggerSmartBomb(): void {
@@ -1782,6 +1870,10 @@ export class XeviousEngine {
 
   private handleGamepadConnected = (): void => {
     this.gamepadConnected = true;
+    if (this.phase === 'title' && !this.userChoseControlMode && !this.autoSwitchedToGamepad) {
+      this.controlMode = 'gamepad';
+      this.autoSwitchedToGamepad = true;
+    }
     this.emitHud(true);
   };
 
@@ -1888,6 +1980,10 @@ export class XeviousEngine {
     const connected = gp !== null;
     if (connected !== this.gamepadConnected) {
       this.gamepadConnected = connected;
+      if (connected && this.phase === 'title' && !this.userChoseControlMode && !this.autoSwitchedToGamepad) {
+        this.controlMode = 'gamepad';
+        this.autoSwitchedToGamepad = true;
+      }
       this.emitHud(true);
     }
 
@@ -1963,7 +2059,7 @@ export class XeviousEngine {
 
     const pauseBtn = this.gamepadConfig.mapping.pause;
     const startPressed = Boolean(gp.buttons[pauseBtn]?.pressed);
-    if (this.gamepadSettingsOpen || this.detectingGamepad) {
+    if (this.gamepadSettingsOpen || this.menuModalOpen || this.detectingGamepad) {
       this.prevGpStart = startPressed;
       return gp;
     }
@@ -2438,38 +2534,63 @@ export class XeviousEngine {
     });
   }
 
-  private updateSpawner(dt: number): void {
-    if (this.bossActive) return;
+  private hasActiveRadar(): boolean {
+    return this.groundEnemies.some((g) => g.kind === 'radar' && g.alive && g.z > -44 && g.z < 20);
+  }
 
+  private getRadarSquadMultiplier(): number {
+    return Math.min(12, Math.pow(1.5, this.missedRadarCount));
+  }
+
+  private updateSpawner(dt: number): void {
     const s = this.activeSettings;
-    this.areaTimer += dt;
-    if (this.areaTimer >= this.areaDuration) {
-      this.spawnBoss();
-      return;
+    const radarActive = this.hasActiveRadar();
+    const radarSquadMul = this.getRadarSquadMultiplier();
+
+    if (!this.bossActive) {
+      this.areaTimer += dt;
+      if (this.areaTimer >= this.areaDuration) {
+        this.spawnBoss();
+        return;
+      }
     }
 
-    // Air enemies (敵機) — supports up to 10x with safe active cap
+    // Air enemies (敵機) — continue attacking during boss fights, and each missed radar multiplies squadron count by 1.5x!
     if (s.enemySpawnRate > 0) {
       this.airSpawnTimer -= dt;
-      if (this.airSpawnTimer <= 0 && this.airEnemies.length < 44) {
+      const airCap = this.bossActive
+        ? Math.min(44, Math.round(28 * Math.min(1.5, radarSquadMul)))
+        : Math.min(64, Math.round(44 * Math.min(1.5, radarSquadMul)));
+      if (this.airSpawnTimer <= 0 && this.airEnemies.length < airCap) {
         const roll = Math.random();
-        if (roll < 0.56) {
+        if (roll < (this.bossActive ? 0.45 : 0.56)) {
           const baseX = (Math.random() - 0.5) * 20;
-          const count = Math.max(2, Math.min(7, Math.round(3 * Math.pow(s.enemySpawnRate, 0.35))));
+          const baseCount = Math.max(2, Math.min(7, Math.round(3 * Math.pow(s.enemySpawnRate, 0.35))));
+          const count = Math.min(24, Math.max(1, Math.round(baseCount * radarSquadMul)));
+          const spacing = count > 8 ? 1.85 : radarSquadMul > 1 ? 2.25 : 2.8;
           for (let i = 0; i < count; i++) {
             this.spawnToroid(
-              THREE.MathUtils.clamp(baseX + (i - (count - 1) / 2) * 2.8, -14, 14),
-              -38 - i * 3.6
+              THREE.MathUtils.clamp(baseX + (i - (count - 1) / 2) * spacing, -14.5, 14.5),
+              -38 - i * (count > 10 ? 2.4 : 3.4)
             );
           }
         } else {
           const sx = (Math.random() - 0.5) * 22;
-          this.spawnInterceptor(sx, -38);
-          this.spawnInterceptor(THREE.MathUtils.clamp(-sx * 0.7, -14, 14), -43);
+          const fighterCount = Math.min(16, Math.max(2, Math.round(2 * radarSquadMul)));
+          for (let i = 0; i < fighterCount; i++) {
+            const sideX = i % 2 === 0 ? sx + Math.floor(i / 2) * 3.0 : -sx * 0.7 - Math.floor(i / 2) * 3.0;
+            this.spawnInterceptor(THREE.MathUtils.clamp(sideX, -14.5, 14.5), -38 - i * (fighterCount > 6 ? 2.8 : 4.2));
+          }
         }
-        this.airSpawnTimer = Math.max(0.28, (3.15 - this.area * 0.14) / s.enemySpawnRate);
+        const baseInterval = this.bossActive
+          ? Math.max(0.7, (3.4 - this.area * 0.1) / s.enemySpawnRate)
+          : Math.max(0.28, (3.15 - this.area * 0.14) / s.enemySpawnRate);
+        this.airSpawnTimer = radarActive ? baseInterval * 0.78 : baseInterval;
       }
     }
+
+    // Pause ground & monolith spawns during boss fight
+    if (this.bossActive) return;
 
     // Spinning indestructible blocks / monolith slabs (ブロック)
     if (s.blockSpawnRate > 0) {
@@ -2639,24 +2760,25 @@ export class XeviousEngine {
     const hp = 1;
     let vx = 0;
     let fireCooldown = 1.2;
+    let turretPivot: THREE.Group | undefined;
 
     if (kind === 'turret') {
       group = createTurretModel(this.textures);
       score = 300;
       const rate = this.activeSettings.turretFireRate;
-      fireCooldown = rate > 0 ? (1.1 + Math.random() * 1.0) / rate : 999;
+      fireCooldown = rate > 0 ? 0.2 + Math.random() * 0.28 : 999;
     } else if (kind === 'tank') {
       group = createTankModel();
+      turretPivot = (group.getObjectByName('turretPivot') as THREE.Group) ?? undefined;
       score = 450;
       vx = (x > 0 ? -3.4 : 3.4) * this.activeSettings.tankSpeed;
       group.rotation.y = vx > 0 ? Math.PI / 2 : -Math.PI / 2;
       const rate = this.activeSettings.tankFireRate;
-      fireCooldown = rate > 0 ? (1.2 + Math.random() * 0.9) / rate : 999;
+      fireCooldown = rate > 0 ? 0.18 + Math.random() * 0.25 : 999;
     } else {
       group = createRadarBaseModel();
       score = 600;
-      const rate = this.activeSettings.turretFireRate;
-      fireCooldown = rate > 0 ? (1.0 + Math.random() * 0.9) / rate : 999;
+      fireCooldown = 999; // Radar bases never fire bullets
     }
 
     this.applySceneObjectTint(group, this.timeOfDay, 'ground');
@@ -2666,6 +2788,10 @@ export class XeviousEngine {
     this.groundEnemies.push({
       kind,
       group,
+      turretPivot,
+      aimedOnPlayer: false,
+      burstRemaining: 0,
+      burstTimer: 0,
       hp,
       x,
       z,
@@ -2686,7 +2812,7 @@ export class XeviousEngine {
     this.bossCoreFireCd = 1.2;
 
     const strength = this.activeSettings.bossStrength;
-    this.fortress = createFortressModel(this.textures, strength);
+    this.fortress = createFortressModel(this.textures, strength, this.area);
     this.applySceneObjectTint(this.fortress.group, this.timeOfDay, 'boss');
     this.fortress.group.position.set(0, AIR_Y + 0.4, this.bossZ);
     this.scene.add(this.fortress.group);
@@ -2830,6 +2956,9 @@ export class XeviousEngine {
           g.alive = false;
           this.groundDestroyed += 1;
           this.addScore(g.score, g.x, 1.8, g.z, 'score');
+          if (g.kind === 'radar') {
+            this.pushPopup('レーダー破壊！（増援阻止）', g.x, 3.6, g.z, 'bonus');
+          }
           this.spawnParticles(g.x, 1.0, g.z, 0xf59e0b, 14, 15);
           this.scene.remove(g.group);
         }
@@ -2934,9 +3063,28 @@ export class XeviousEngine {
 
       if (g.kind === 'tank' && g.alive) {
         g.x += g.vx * dt;
-        if (Math.abs(g.x) > FIELD_HALF_X - 2) {
+        const maxTankX = FIELD_HALF_X - 2;
+        if (Math.abs(g.x) > maxTankX) {
+          g.x = Math.sign(g.x) * maxTankX;
           g.vx *= -1;
           g.group.rotation.y = g.vx > 0 ? Math.PI / 2 : -Math.PI / 2;
+          if (g.turretPivot) {
+            g.turretPivot.rotation.y += Math.PI;
+          }
+        }
+        // Rotate tank turret smoothly to aim at player before firing
+        if (g.turretPivot) {
+          const worldYaw = Math.atan2(this.playerX - g.x, this.playerZ - g.z);
+          const targetLocal = worldYaw - g.group.rotation.y;
+          let diff = targetLocal - g.turretPivot.rotation.y;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          const turnSpeed = 4.8 + s.tankSpeed * 0.6;
+          const turnStep = Math.min(Math.abs(diff), turnSpeed * dt);
+          g.turretPivot.rotation.y += Math.sign(diff) * turnStep;
+          while (g.turretPivot.rotation.y > Math.PI) g.turretPivot.rotation.y -= Math.PI * 2;
+          while (g.turretPivot.rotation.y < -Math.PI) g.turretPivot.rotation.y += Math.PI * 2;
+          g.aimedOnPlayer = Math.abs(diff) < 0.28;
         }
       }
 
@@ -2969,25 +3117,79 @@ export class XeviousEngine {
 
           if (!g.firedBurst && g.revealProgress >= 0.9 && this.respawnTimer <= 0) {
             g.firedBurst = true;
-            this.fireSpreadBullets(g.x, AIR_Y, g.z, 14.2, s.buriedTurretBurstCount, 0.24);
+            this.fireSpreadBullets(g.x, h + 1.55, g.z, 14.2, s.buriedTurretBurstCount, 0.24);
             this.spawnParticles(g.x, h + 1.8, g.z, 0xfb7185, 6, 8);
           }
         }
       }
 
-      // Ground turrets, radar bases & tanks fire glowing aerial orbs
-      if (g.alive && g.kind !== 'obelisk' && g.kind !== 'buried' && this.respawnTimer <= 0 && g.z > -32 && g.z < 2) {
-        const rate = g.kind === 'tank' ? s.tankFireRate : s.turretFireRate;
-        if (rate > 0) {
-          g.fireCooldown -= dt * rate;
-          if (g.fireCooldown <= 0) {
-            this.fireEnemyBullet(g.x, AIR_Y, g.z, 13.5);
-            g.fireCooldown = g.kind === 'radar' ? 1.85 : g.kind === 'tank' ? 2.1 : 2.2;
+      // Ground units fire aerial orbs aimed straight at the player from their actual muzzle heights:
+      // - Tanks aim turret at player, then fire rapid consecutive bursts scaled by tankFireRate
+      // - Ground turrets fire fan-spread volleys centered on the player scaled by turretFireRate
+      // - Radar bases do NOT fire bullets; letting one escape multiplies future air squadrons by 1.5x
+      if (g.alive && g.kind !== 'obelisk' && g.kind !== 'buried' && g.kind !== 'radar' && this.respawnTimer <= 0 && g.z > -36 && g.z < 4) {
+        if (g.kind === 'tank') {
+          const rate = s.tankFireRate;
+          if (rate > 0) {
+            if ((g.burstRemaining ?? 0) > 0) {
+              g.burstTimer = (g.burstTimer ?? 0) - dt;
+              if (g.burstTimer <= 0) {
+                const yaw = g.group.rotation.y + (g.turretPivot?.rotation.y ?? 0);
+                const mx = g.x + Math.sin(yaw) * 1.42;
+                const mz = g.z + Math.cos(yaw) * 1.42;
+                const my = h + 1.16;
+                if (this.fireEnemyBullet(mx, my, mz, 14.5)) {
+                  this.spawnParticles(mx, my, mz, 0xfbbf24, 3, 6);
+                }
+                g.burstRemaining = (g.burstRemaining ?? 1) - 1;
+                if (g.burstRemaining > 0) {
+                  g.burstTimer = 0.13;
+                } else {
+                  g.fireCooldown = Math.max(0.75, 1.45 / Math.sqrt(Math.max(0.5, rate)));
+                }
+              }
+            } else {
+              g.fireCooldown -= dt;
+              if (g.fireCooldown <= 0 && g.aimedOnPlayer === true) {
+                const burstCount = Math.max(1, Math.round(rate * 2));
+                const yaw = g.group.rotation.y + (g.turretPivot?.rotation.y ?? 0);
+                const mx = g.x + Math.sin(yaw) * 1.42;
+                const mz = g.z + Math.cos(yaw) * 1.42;
+                const my = h + 1.16;
+                if (this.fireEnemyBullet(mx, my, mz, 14.5)) {
+                  this.spawnParticles(mx, my, mz, 0xfbbf24, 3, 6);
+                }
+                g.burstRemaining = burstCount - 1;
+                if (g.burstRemaining > 0) {
+                  g.burstTimer = 0.13;
+                } else {
+                  g.fireCooldown = Math.max(0.75, 1.45 / Math.sqrt(Math.max(0.5, rate)));
+                }
+              }
+            }
+          }
+        } else if (g.kind === 'turret') {
+          const rate = s.turretFireRate;
+          if (rate > 0) {
+            g.fireCooldown -= dt;
+            if (g.fireCooldown <= 0) {
+              const fanCount = Math.max(1, Math.round(rate * 3));
+              const spreadStep = fanCount > 1 ? Math.min(0.22, 1.25 / (fanCount - 1)) : 0;
+              if (this.fireSpreadBullets(g.x, h + 1.55, g.z, 13.8, fanCount, spreadStep)) {
+                this.spawnParticles(g.x, h + 1.55, g.z, 0xfb7185, 4, 7);
+              }
+              g.fireCooldown = Math.max(0.85, 1.45 / Math.sqrt(Math.max(0.5, rate)));
+            }
           }
         }
       }
 
       if (!g.alive || g.z > 24) {
+        if (g.kind === 'radar' && g.alive && g.z > 24) {
+          this.missedRadarCount += 1;
+          const mul = this.getRadarSquadMultiplier();
+          this.pushPopup(`レーダー通過！飛行隊×${mul.toFixed(1)}`, g.x, 3.8, 12, 'bonus');
+        }
         this.scene.remove(g.group);
         this.groundEnemies.splice(i, 1);
       }
@@ -3036,11 +3238,14 @@ export class XeviousEngine {
       this.fortress.coreMaterial.emissiveIntensity = 1.8 + Math.sin(this.bossPhaseTime * 12) * 0.55;
     }
 
-    // Fire patterns driven by bossBulletCount
+    // Fire patterns driven by bossBulletCount AND escalate over elapsed fight time!
     const bossCount = Math.max(1, Math.round(this.activeSettings.bossBulletCount));
+    const timeEscalation = Math.min(6, Math.floor(this.bossPhaseTime / 8));
+    const cooldownScale = Math.max(0.48, 1 - this.bossPhaseTime * 0.012);
     if (this.respawnTimer <= 0) {
       if (!this.bossCoreExposed) {
-        const perBattery = Math.max(1, Math.min(3, Math.ceil(bossCount / 4)));
+        const basePerBattery = Math.max(1, Math.min(3, Math.ceil(bossCount / 4)));
+        const perBattery = Math.min(6, basePerBattery + Math.floor((timeEscalation + 1) / 2));
         for (const b of this.fortress.batteries) {
           if (!b.alive) continue;
           b.fireCooldown -= dt;
@@ -3049,25 +3254,26 @@ export class XeviousEngine {
               this.bossX + b.offset.x,
               AIR_Y,
               this.bossZ + b.offset.z,
-              15.0,
+              15.0 + timeEscalation * 0.35,
               perBattery,
-              0.2
+              perBattery >= 4 ? 0.17 : 0.2
             );
-            b.fireCooldown = 1.85 + Math.random() * 0.75;
+            b.fireCooldown = (1.85 + Math.random() * 0.65) * cooldownScale;
           }
         }
       } else {
         this.bossCoreFireCd -= dt;
         if (this.bossCoreFireCd <= 0) {
+          const coreBullets = Math.min(18, bossCount + timeEscalation);
           this.fireSpreadBullets(
             this.bossX,
             AIR_Y,
             this.bossZ,
-            16.5,
-            bossCount,
-            bossCount > 7 ? 0.16 : 0.22
+            16.5 + timeEscalation * 0.4,
+            coreBullets,
+            coreBullets > 7 ? 0.15 : 0.22
           );
-          this.bossCoreFireCd = 1.55;
+          this.bossCoreFireCd = Math.max(0.62, 1.55 * cooldownScale);
         }
       }
     }
@@ -3080,6 +3286,8 @@ export class XeviousEngine {
     if (!battery.alive || !this.fortress) return;
     battery.hp -= damage;
     this.bossHp = Math.max(0, this.bossHp - damage);
+    const hpRatio = Math.max(0, battery.hp / Math.max(1, battery.maxHp));
+    battery.domeMat.emissiveIntensity = 0.45 + hpRatio * 1.15;
     const bx = this.bossX + battery.offset.x;
     const bz = this.bossZ + battery.offset.z;
     this.spawnParticles(bx, AIR_Y + 1.5, bz, 0x38bdf8, 5, 10);
@@ -3143,6 +3351,7 @@ export class XeviousEngine {
     // Advance to next Area!
     this.area += 1;
     this.areaTimer = 0;
+    this.missedRadarCount = 0;
     this.applyAreaAtmosphere(this.area);
     this.sound.startBgm('normal');
     const todLabel = TIME_OF_DAY_LABELS[this.timeOfDay];
@@ -3153,9 +3362,9 @@ export class XeviousEngine {
     this.emitHud(true);
   }
 
-  private fireEnemyBullet(x: number, y: number, z: number, speed: number): void {
+  private fireEnemyBullet(x: number, y: number, z: number, speed: number): boolean {
     const angle = Math.atan2(this.playerZ - z, this.playerX - x);
-    this.spawnDirectedBullet(x, y, z, angle, speed);
+    return this.spawnDirectedBullet(x, y, z, angle, speed);
   }
 
   private fireSpreadBullets(
@@ -3165,16 +3374,21 @@ export class XeviousEngine {
     speed: number,
     count: number,
     spreadRad: number
-  ): void {
+  ): boolean {
     const n = Math.max(1, Math.round(count));
     const baseAngle = Math.atan2(this.playerZ - z, this.playerX - x);
+    let spawnedAny = false;
     for (let k = 0; k < n; k++) {
       const ang = baseAngle + (k - (n - 1) / 2) * spreadRad;
-      this.spawnDirectedBullet(x, y, z, ang, speed);
+      if (this.spawnDirectedBullet(x, y, z, ang, speed)) {
+        spawnedAny = true;
+      }
     }
+    return spawnedAny;
   }
 
-  private spawnDirectedBullet(x: number, y: number, z: number, angle: number, speed: number): void {
+  private spawnDirectedBullet(x: number, y: number, z: number, angle: number, speed: number): boolean {
+    if (this.enemyBullets.length >= 600) return false;
     const mesh = new THREE.Mesh(this.eBulletGeo, this.eBulletMat);
     const core = new THREE.Mesh(this.eBulletCoreGeo, this.eBulletCoreMat);
     mesh.add(core);
@@ -3182,15 +3396,24 @@ export class XeviousEngine {
     this.scene.add(mesh);
 
     const s = speed * this.diff.bulletSpeedMul;
+    let vy = 0;
+    if (y < AIR_Y - 0.05) {
+      const dist = Math.max(4, Math.hypot(this.playerX - x, this.playerZ - z));
+      const travelTime = dist / Math.max(1, s);
+      vy = (AIR_Y - y) / travelTime;
+    }
+
     this.enemyBullets.push({
       mesh,
       x,
       y,
       z,
       vx: Math.cos(angle) * s,
+      vy,
       vz: Math.sin(angle) * s,
       radius: 0.31,
     });
+    return true;
   }
 
   private updateEnemyBullets(dt: number): void {
@@ -3199,6 +3422,9 @@ export class XeviousEngine {
       if (!b) continue;
       b.x += b.vx * dt;
       b.z += b.vz * dt;
+      if (b.y < AIR_Y) {
+        b.y = Math.min(AIR_Y, b.y + b.vy * dt);
+      }
       b.mesh.position.set(b.x, b.y, b.z);
 
       // Tighter, fairer player hitbox matching half-size enemy bullets (skipped during test flight)
@@ -3540,8 +3766,10 @@ export class XeviousEngine {
   }
 
   private saveHighScore(): void {
+    const serialized = JSON.stringify(this.highScores);
+    writeCookie(HIGH_SCORE_COOKIE_NAME, serialized, 365);
     try {
-      window.localStorage.setItem(HIGH_SCORE_TABLE_KEY, JSON.stringify(this.highScores));
+      window.localStorage.setItem(HIGH_SCORE_TABLE_KEY, serialized);
     } catch {
       // ignore storage errors
     }
@@ -3584,6 +3812,7 @@ export class XeviousEngine {
       totalMultiplier: totalMul,
       score: this.score,
       highScore: this.highScore,
+      previousHighScore: this.previousHighScoreAtStart,
       highScores: { ...this.highScores },
       lives: this.lives,
       bombs: this.bombs,
@@ -3592,6 +3821,9 @@ export class XeviousEngine {
       timeOfDay: this.timeOfDay,
       weather: this.weather,
       areaProgress: this.bossActive ? 1 : Math.min(1, this.areaTimer / this.areaDuration),
+      radarActive: this.hasActiveRadar(),
+      radarSquadMultiplier: this.getRadarSquadMultiplier(),
+      bossEscalated: this.bossActive && this.bossPhaseTime >= 16,
       boss: {
         active: this.bossActive,
         name: `ANDOR CORE ${this.area}`,

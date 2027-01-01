@@ -383,15 +383,21 @@ export function createTankModel(): THREE.Group {
   hull.castShadow = true;
   group.add(hull);
 
+  const turretPivot = new THREE.Group();
+  turretPivot.name = 'turretPivot';
+  turretPivot.position.set(0, 1.08, -0.05);
+
   const turret = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.68, 0.45, 6), armorMat);
-  turret.position.set(0, 1.12, -0.05);
+  turret.position.set(0, 0.04, 0);
   turret.castShadow = true;
-  group.add(turret);
+  turretPivot.add(turret);
 
   const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 1.3, 8), gunMat);
   barrel.rotation.x = Math.PI / 2;
-  barrel.position.set(0, 1.16, 0.72);
-  group.add(barrel);
+  barrel.position.set(0, 0.08, 0.77);
+  turretPivot.add(barrel);
+
+  group.add(turretPivot);
 
   return group;
 }
@@ -546,7 +552,7 @@ export function createBuriedTurretModel(textures: ProceduralTextures): {
   return { group, riser, hatchMat };
 }
 
-export function createFortressModel(textures: ProceduralTextures, hpMul: number): FortressRig {
+export function createFortressModel(textures: ProceduralTextures, hpMul: number, areaNum = 1): FortressRig {
   // Massive hovering multi-ring hexagonal fortress (Andor Genesis-inspired)
   const group = new THREE.Group();
 
@@ -626,6 +632,9 @@ export function createFortressModel(textures: ProceduralTextures, hpMul: number)
     roughness: 0.42,
   });
 
+  const domeStageMul = 1 + Math.max(0, areaNum - 1) * 0.35;
+  const domeScale = Math.min(1.22, 1 + Math.max(0, areaNum - 1) * 0.04);
+
   const batteries = batteryOffsets.map((offset, idx) => {
     const bGroup = new THREE.Group();
     bGroup.position.copy(offset);
@@ -634,18 +643,18 @@ export function createFortressModel(textures: ProceduralTextures, hpMul: number)
     bGroup.add(bPlinth);
 
     const domeMat = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0284c7,
-      emissiveIntensity: 0.9,
+      color: areaNum >= 3 ? 0x67e8f9 : 0x38bdf8,
+      emissive: areaNum >= 3 ? 0x06b6d4 : 0x0284c7,
+      emissiveIntensity: Math.min(1.8, 0.9 + Math.max(0, areaNum - 1) * 0.14),
       metalness: 0.35,
       roughness: 0.25,
     });
-    const bDome = new THREE.Mesh(new THREE.SphereGeometry(0.76, 12, 10), domeMat);
+    const bDome = new THREE.Mesh(new THREE.SphereGeometry(0.76 * domeScale, 12, 10), domeMat);
     bDome.position.y = 0.55;
     bGroup.add(bDome);
 
     group.add(bGroup);
-    const maxHp = Math.round(5 * hpMul);
+    const maxHp = Math.round(5 * hpMul * domeStageMul);
     return {
       mesh: bGroup,
       domeMat,

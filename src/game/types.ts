@@ -447,6 +447,7 @@ export interface GameHudSnapshot {
   totalMultiplier: number; // scoreMultiplier * stageMultiplier
   score: number;
   highScore: number;
+  previousHighScore: number | null;
   highScores: HighScoreTable;
   lives: number;
   bombs: number;
@@ -455,6 +456,9 @@ export interface GameHudSnapshot {
   timeOfDay: TimeOfDayId;
   weather: WeatherId;
   areaProgress: number; // 0..1 until boss
+  radarActive: boolean;
+  radarSquadMultiplier: number;
+  bossEscalated: boolean;
   boss: BossHudState;
   muted: boolean;
   rapidFire: boolean;

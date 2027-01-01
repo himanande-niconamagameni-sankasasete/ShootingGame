@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Clock, CloudSun, Gamepad2, Keyboard, Minus, Pause, Play, Plus, Radio, RotateCcw, Settings2, Shield, ShieldCheck, SlidersHorizontal, Trophy, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import { XeviousEngine } from './game/engine';
+import { GamepadMenuScope, useGamepadMenu } from './hooks/useGamepadMenu';
 import {
   CustomDifficultySettings,
   DEFAULT_GAMEPAD_CONFIG,
@@ -64,6 +65,7 @@ const INITIAL_HUD: GameHudSnapshot = {
   totalMultiplier: DIFFICULTIES.normal.scoreMultiplier,
   score: 0,
   highScore: 0,
+  previousHighScore: null,
   highScores: { ...EMPTY_HIGH_SCORE_TABLE },
   lives: 3,
   bombs: 3,
@@ -72,7 +74,10 @@ const INITIAL_HUD: GameHudSnapshot = {
   timeOfDay: 'morning',
   weather: 'clear',
   areaProgress: 0,
+  radarActive: false,
+  radarSquadMultiplier: 1,
   boss: { active: false, name: '', hp: 0, maxHp: 1, coreExposed: false },
+  bossEscalated: false,
   muted: false,
   rapidFire: false,
   enemiesDestroyed: 0,
@@ -91,12 +96,19 @@ function formatCountdown(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-const SCORE_TABLE_SLOTS: Array<{ key: keyof HighScoreTable; label: string; shortLabel: string; accent: string }> = [
-  { key: 'easy', label: 'EASY', shortLabel: 'EASY', accent: 'text-emerald-300' },
-  { key: 'normal', label: 'NORMAL', shortLabel: 'NORMAL', accent: 'text-amber-300' },
-  { key: 'hard', label: 'HARD', shortLabel: 'HARD', accent: 'text-rose-300' },
-  { key: 'custom', label: 'CUSTOM', shortLabel: 'CUSTOM', accent: 'text-sky-300' },
-  { key: 'timeattack3m', label: 'TIME ATTACK (3分)', shortLabel: 'TA 3分', accent: 'text-violet-300' },
+const SCORE_TABLE_SLOTS: Array<{
+  key: keyof HighScoreTable;
+  label: string;
+  shortLabel: string;
+  accent: string;
+  barClass: string;
+  condition: string;
+}> = [
+  { key: 'easy', label: 'EASY', shortLabel: 'EASY', accent: 'text-emerald-300', barClass: 'bg-emerald-400', condition: 'フルオート・通常プレイ' },
+  { key: 'normal', label: 'NORMAL', shortLabel: 'NORMAL', accent: 'text-amber-300', barClass: 'bg-amber-400', condition: 'フルオート・通常プレイ' },
+  { key: 'hard', label: 'HARD', shortLabel: 'HARD', accent: 'text-rose-300', barClass: 'bg-rose-400', condition: 'フルオート・通常プレイ' },
+  { key: 'custom', label: 'CUSTOM', shortLabel: 'CUSTOM', accent: 'text-sky-300', barClass: 'bg-sky-400', condition: `フルオート・HARD合計値（${HARD_SETTINGS_SUM.toFixed(2)}）超` },
+  { key: 'timeattack3m', label: 'TIME ATTACK (3分)', shortLabel: 'TA 3分', accent: 'text-violet-300', barClass: 'bg-violet-400', condition: 'フルオート・3分設定時' },
 ];
 
 function getStageMultiplierBadgeClass(key: StagePoolKey): string {
@@ -204,6 +216,13 @@ const SETTING_GROUPS: Array<{ title: string; items: SliderDef[] }> = [
   },
 ];
 
+const SLIDER_DEF_MAP: Record<string, SliderDef> = {};
+for (const group of SETTING_GROUPS) {
+  for (const item of group.items) {
+    SLIDER_DEF_MAP[item.key] = item;
+  }
+}
+
 function formatSettingValue(value: number, unit: 'mul' | 'count'): string {
   if (unit === 'count') return `${Math.round(value)}発`;
   if (value === 0) return 'なし';
@@ -226,6 +245,7 @@ export default function App() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showGamepadModal, setShowGamepadModal] = useState(false);
   const [showStageModal, setShowStageModal] = useState(false);
+  const [showScoreboardModal, setShowScoreboardModal] = useState(false);
   const [rebindingAction, setRebindingAction] = useState<GamepadAction | null>(null);
   const rebindWaitReleaseRef = useRef(false);
 
@@ -251,6 +271,10 @@ export default function App() {
   }, [showGamepadModal]);
 
   useEffect(() => {
+    engineRef.current?.setMenuModalOpen(showSettingsModal || showStageModal || showScoreboardModal);
+  }, [showSettingsModal, showStageModal, showScoreboardModal]);
+
+  useEffect(() => {
     if (!showGamepadModal || !rebindingAction || hud.gamepadLive.detectingGamepad) return;
     const pressed = hud.gamepadLive.pressedButtons;
     if (rebindWaitReleaseRef.current) {
@@ -264,6 +288,91 @@ export default function App() {
       setRebindingAction(null);
     }
   }, [showGamepadModal, rebindingAction, hud.gamepadLive.detectingGamepad, hud.gamepadLive.pressedButtons]);
+
+  const gpMenuScope: GamepadMenuScope = showGamepadModal
+    ? null
+    : hud.phase === 'title'
+    ? showScoreboardModal
+      ? 'scoreboard'
+      : showStageModal
+      ? 'stage'
+      : showSettingsModal
+      ? 'settings'
+      : 'title'
+    : hud.phase === 'paused'
+    ? 'pause'
+    : hud.phase === 'gameover'
+    ? 'gameover'
+    : null;
+
+  useGamepadMenu({
+    activeScope: gpMenuScope,
+    gamepadConnected: hud.gamepadConnected,
+    activeGamepadIndex: hud.gamepadLive.activeIndex,
+    deadzone: hud.gamepadConfig.deadzone,
+    onNavigate: () => engineRef.current?.playMenuNavSound(),
+    onItemButton: (itemId, kind, btn, el) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+
+      if (kind === 'toggle') {
+        const turnOn = btn === 'a';
+        if (itemId === 'sound-toggle') {
+          eng.setSoundMuted(!turnOn);
+        } else if (itemId === 'rapid-toggle') {
+          eng.setRapidFire(turnOn);
+        } else if (itemId === 'ta-toggle' || itemId === 'settings-ta-toggle') {
+          eng.setTimeAttackConfig(turnOn);
+        } else if (itemId.startsWith('stage-')) {
+          const key = itemId.slice(6) as StagePoolKey;
+          eng.setStageSelectionKey(key, turnOn);
+        }
+        return;
+      }
+
+      if (kind === 'stepper') {
+        const delta = btn === 'a' ? 1 : -1;
+        const nextMin = Math.max(1, Math.min(15, hud.timeAttackMinutes + delta));
+        eng.setTimeAttackConfig(true, nextMin);
+        return;
+      }
+
+      if (kind === 'range' && itemId.startsWith('slider-')) {
+        const key = itemId.slice(7) as keyof CustomDifficultySettings;
+        const def = SLIDER_DEF_MAP[key];
+        if (!def) return;
+        const cur = hud.customSettings[key];
+        const delta = btn === 'a' ? def.step : -def.step;
+        const raw = cur + delta;
+        const snapped = Math.round(raw / def.step) * def.step;
+        const clamped = Math.max(def.min, Math.min(def.max, Number(snapped.toFixed(2))));
+        if (clamped !== cur) {
+          eng.updateCustomSettings({ [key]: clamped });
+        }
+        return;
+      }
+
+      if (btn === 'a') {
+        el.click();
+      }
+    },
+    onBack: () => {
+      if (showScoreboardModal) {
+        engineRef.current?.playMenuNavSound();
+        setShowScoreboardModal(false);
+      } else if (showStageModal) {
+        engineRef.current?.playMenuNavSound();
+        setShowStageModal(false);
+      } else if (showSettingsModal) {
+        engineRef.current?.playMenuNavSound();
+        setShowSettingsModal(false);
+      } else if (hud.phase === 'paused') {
+        engineRef.current?.togglePause();
+      } else if (hud.phase === 'gameover') {
+        engineRef.current?.returnToTitle();
+      }
+    },
+  });
 
   const currentDiff = DIFFICULTIES[hud.difficulty];
   const bossPct = hud.boss.maxHp > 0 ? Math.max(0, Math.min(100, (hud.boss.hp / hud.boss.maxHp) * 100)) : 0;
@@ -291,6 +400,14 @@ export default function App() {
     : !hud.timeAttackEnabled && hud.difficulty === 'custom' && !customOverHard
     ? 'HARD超過必要'
     : null;
+  const maxRecordedScore = Math.max(
+    1,
+    ...SCORE_TABLE_SLOTS.map((slot) => hud.highScores[slot.key] ?? 0)
+  );
+  const currentSlotBest = activeScoreSlotKey ? hud.highScores[activeScoreSlotKey] : null;
+  const compareBase = hud.scoreRecordEligible ? hud.previousHighScore : currentSlotBest;
+  const compareDiff = compareBase !== null ? hud.score - compareBase : null;
+  const compareMaxBar = Math.max(1, hud.score, compareBase ?? 0);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#0b1622] text-slate-100">
@@ -395,11 +512,18 @@ export default function App() {
               )}
               {hud.boss.active ? (
                 <>
-                  <div className="flex w-full items-center justify-between text-xs font-medium tracking-wider">
+                  <div className="flex w-full items-center justify-between gap-2 text-xs font-medium tracking-wider">
                     <span className="font-display font-semibold text-rose-300">{hud.boss.name}</span>
-                    <span className="text-amber-300">
-                      {hud.boss.coreExposed ? 'コア露出中' : '砲台を破壊'}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {hud.bossEscalated && (
+                        <span className="border border-rose-400/60 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold text-rose-200 whitespace-nowrap">
+                          弾幕強化中
+                        </span>
+                      )}
+                      <span className="text-amber-300 whitespace-nowrap">
+                        {hud.boss.coreExposed ? 'コア露出中' : '砲台を破壊'}
+                      </span>
+                    </div>
                   </div>
                   <div className="mt-1.5 h-2.5 w-full overflow-hidden bg-slate-800">
                     <div
@@ -410,7 +534,7 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <div className="flex w-full items-center justify-between text-xs text-slate-200">
+                  <div className="flex w-full items-center justify-between gap-2 text-xs text-slate-200">
                     <span className="font-display font-semibold tracking-wider">
                       AREA {String(hud.area).padStart(2, '0')}
                       {hud.stageFullAuto ? ` · S${hud.seasonCycle}` : ''} · {TIME_OF_DAY_LABELS[hud.timeOfDay]}
@@ -418,9 +542,21 @@ export default function App() {
                         ? `・${WEATHER_LABELS[hud.weather]}`
                         : ''}
                     </span>
-                    <span className="text-slate-300">
-                      {currentDiff.labelEn} · {Math.round(hud.areaProgress * 100)}%
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {hud.radarActive && (
+                        <span className="border border-amber-400/60 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200 whitespace-nowrap">
+                          レーダー稼働
+                        </span>
+                      )}
+                      {hud.radarSquadMultiplier > 1 && (
+                        <span className="border border-rose-400/60 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold tabular-nums text-rose-200 whitespace-nowrap">
+                          飛行隊×{hud.radarSquadMultiplier.toFixed(1)}
+                        </span>
+                      )}
+                      <span className="text-slate-300 whitespace-nowrap">
+                        {currentDiff.labelEn} · {Math.round(hud.areaProgress * 100)}%
+                      </span>
+                    </div>
                   </div>
                   <div className="mt-1.5 h-1.5 w-full overflow-hidden bg-slate-800">
                     <div
@@ -588,9 +724,12 @@ export default function App() {
       )}
 
       {/* Title & Difficulty Selection Screen */}
-      {hud.phase === 'title' && !showSettingsModal && !showGamepadModal && !showStageModal && (
+      {hud.phase === 'title' && !showSettingsModal && !showGamepadModal && !showStageModal && !showScoreboardModal && (
         <main className="fixed inset-0 z-30 flex flex-col items-center justify-center px-4 py-4">
-          <div className="w-full max-w-4xl border border-white/15 bg-slate-950/78 px-6 py-5 text-center sm:px-7">
+          <div
+            data-gp-scope="title"
+            className="w-full max-w-4xl border border-white/15 bg-slate-950/78 px-6 py-5 text-center sm:px-7"
+          >
             <div className="text-[11px] font-medium tracking-[0.26em] text-amber-300">
               3D VERTICAL SHOOTER
             </div>
@@ -604,7 +743,7 @@ export default function App() {
             {/* Difficulty Selection */}
             <div className="mt-4">
               <div className="mb-2 text-[11px] font-medium tracking-widest text-slate-300">
-                難易度を選択（← → キーでも選択可能）
+                難易度を選択（← → キー／スティックで選択可能）
               </div>
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 {DIFFICULTY_ORDER.map((id) => {
@@ -618,6 +757,8 @@ export default function App() {
                     <button
                       key={id}
                       type="button"
+                      data-gp-item={`diff-${id}`}
+                      data-gp-kind="action"
                       onClick={() => {
                         engineRef.current?.setDifficulty(id);
                         if (isCustom) setShowSettingsModal(true);
@@ -652,6 +793,9 @@ export default function App() {
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
               <button
                 type="button"
+                data-gp-item="start"
+                data-gp-kind="action"
+                data-gp-default="true"
                 onClick={() => engineRef.current?.startGame(hud.difficulty)}
                 className="flex items-center gap-2 bg-amber-400 px-8 py-2.5 font-display text-base font-bold tracking-wider text-slate-950 transition-colors hover:bg-amber-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-300 whitespace-nowrap"
               >
@@ -660,6 +804,8 @@ export default function App() {
               </button>
               <button
                 type="button"
+                data-gp-item="stage-modal"
+                data-gp-kind="action"
                 onClick={() => setShowStageModal(true)}
                 className="flex items-center gap-2 border border-amber-400/50 bg-amber-950/55 px-4 py-2.5 text-xs font-medium text-amber-100 transition-colors hover:border-amber-300 hover:text-white whitespace-nowrap sm:text-sm"
               >
@@ -668,6 +814,8 @@ export default function App() {
               </button>
               <button
                 type="button"
+                data-gp-item="settings-modal"
+                data-gp-kind="action"
                 onClick={() => {
                   engineRef.current?.setDifficulty('custom');
                   setShowSettingsModal(true);
@@ -679,6 +827,18 @@ export default function App() {
               </button>
               <button
                 type="button"
+                data-gp-item="scoreboard-modal"
+                data-gp-kind="action"
+                onClick={() => setShowScoreboardModal(true)}
+                className="flex items-center gap-2 border border-amber-300/45 bg-slate-900/85 px-4 py-2.5 text-xs font-medium text-amber-200 transition-colors hover:border-amber-300 hover:text-white whitespace-nowrap sm:text-sm"
+              >
+                <Trophy className="h-4 w-4 text-amber-300" />
+                スコアボード
+              </button>
+              <button
+                type="button"
+                data-gp-item="sound-toggle"
+                data-gp-kind="toggle"
                 onClick={() => engineRef.current?.toggleMute()}
                 className="flex items-center gap-1.5 border border-white/25 bg-slate-900/80 px-3.5 py-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-white/50 hover:text-white whitespace-nowrap sm:text-sm"
               >
@@ -687,6 +847,8 @@ export default function App() {
               </button>
               <button
                 type="button"
+                data-gp-item="rapid-toggle"
+                data-gp-kind="toggle"
                 onClick={() => engineRef.current?.toggleRapidFire()}
                 className={`flex items-center gap-1.5 border px-3.5 py-2.5 text-xs font-medium transition-colors whitespace-nowrap sm:text-sm ${
                   hud.rapidFire
@@ -704,6 +866,8 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
+                  data-gp-item="ta-toggle"
+                  data-gp-kind="toggle"
                   onClick={() => engineRef.current?.setTimeAttackConfig(!hud.timeAttackEnabled)}
                   className={`flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     hud.timeAttackEnabled
@@ -714,7 +878,11 @@ export default function App() {
                   <Clock className={`h-3.5 w-3.5 ${hud.timeAttackEnabled ? 'text-violet-300' : 'text-slate-400'}`} />
                   タイムアタック：{hud.timeAttackEnabled ? 'ON' : 'OFF'}
                 </button>
-                <div className="inline-flex items-center border border-white/20 bg-slate-900/80">
+                <div
+                  data-gp-item="ta-minutes"
+                  data-gp-kind="stepper"
+                  className="inline-flex items-center border border-white/20 bg-slate-900/80"
+                >
                   <button
                     type="button"
                     aria-label="制限時間を1分減らす"
@@ -760,6 +928,8 @@ export default function App() {
               <div className="inline-flex border border-white/20 bg-slate-900/80 p-0.5">
                 <button
                   type="button"
+                  data-gp-item="ctrl-keyboard"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.setControlMode('keyboard')}
                   className={`flex items-center gap-1.5 px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                     hud.controlMode === 'keyboard'
@@ -772,6 +942,8 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  data-gp-item="ctrl-gamepad"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.setControlMode('gamepad')}
                   className={`flex items-center gap-1.5 px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                     hud.controlMode === 'gamepad'
@@ -794,6 +966,8 @@ export default function App() {
                   </span>
                   <button
                     type="button"
+                    data-gp-item="gp-modal"
+                    data-gp-kind="action"
                     onClick={() => setShowGamepadModal(true)}
                     className="flex items-center gap-1.5 border border-sky-400/55 bg-sky-950/70 px-2.5 py-1 text-xs font-medium text-sky-200 transition-colors hover:border-sky-300 hover:text-white whitespace-nowrap"
                   >
@@ -802,6 +976,8 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    data-gp-item="test-flight"
+                    data-gp-kind="action"
                     onClick={() => engineRef.current?.startTestMode()}
                     className="flex items-center gap-1.5 border border-emerald-400/55 bg-emerald-950/65 px-2.5 py-1 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-300 hover:text-white whitespace-nowrap"
                   >
@@ -874,10 +1050,109 @@ export default function App() {
         </main>
       )}
 
+      {/* Dedicated Scoreboard Modal */}
+      {hud.phase === 'title' && showScoreboardModal && (
+        <main className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/75 px-4 py-5">
+          <div
+            data-gp-scope="scoreboard"
+            className="flex max-h-[92vh] w-full max-w-2xl flex-col border border-white/20 bg-slate-950/95 text-slate-100"
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-white/12 px-6 py-4">
+              <div>
+                <h2 className="flex items-center gap-2 font-display text-2xl font-bold tracking-wider text-white">
+                  <Trophy className="h-5 w-5 text-amber-300" />
+                  スコアボード（各モード最高得点）
+                </h2>
+                <p className="mt-1 text-xs text-slate-300">
+                  Cookie（クッキー）に自動保存され、次回プレイ時に読み込まれます
+                </p>
+              </div>
+              <button
+                type="button"
+                data-gp-item="scoreboard-x"
+                data-gp-kind="action"
+                onClick={() => setShowScoreboardModal(false)}
+                aria-label="閉じる"
+                className="flex h-8 w-8 shrink-0 items-center justify-center border border-white/20 bg-slate-900 text-slate-300 transition-colors hover:border-white/50 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto px-6 py-5">
+              <div className="space-y-3">
+                {SCORE_TABLE_SLOTS.map((slot) => {
+                  const val = hud.highScores[slot.key];
+                  const isCurrent = activeScoreSlotKey === slot.key;
+                  const pct = val !== null && val > 0 ? Math.max(4, Math.min(100, (val / maxRecordedScore) * 100)) : 0;
+                  return (
+                    <div
+                      key={slot.key}
+                      className={`border px-4 py-3 ${
+                        isCurrent
+                          ? 'border-amber-400/75 bg-amber-500/10'
+                          : 'border-white/12 bg-slate-900/70'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`font-display text-base font-bold tracking-wider ${slot.accent}`}>
+                            {slot.label}
+                          </span>
+                          {isCurrent && (
+                            <span className="border border-amber-400/60 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                              現在選択中
+                            </span>
+                          )}
+                          <span className="text-[11px] text-slate-400">{slot.condition}</span>
+                        </div>
+                        <div
+                          className={`font-mono text-2xl font-bold tabular-nums ${
+                            val === null ? 'text-slate-500' : 'text-white'
+                          }`}
+                        >
+                          {val === null ? '未記録' : val.toLocaleString()}
+                        </div>
+                      </div>
+                      <div className="mt-2 h-2 w-full overflow-hidden bg-slate-800">
+                        <div
+                          className={`h-full transition-[width] duration-300 ${slot.barClass}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="mt-4 border border-white/10 bg-slate-900/55 px-4 py-2.5 text-[11px] leading-relaxed text-slate-300">
+                ※各モードの最高得点はブラウザの <span className="font-semibold text-white">Cookie</span> に保存（ローカルストレージにもバックアップ）され、次回起動時に自動反映されます。テスト飛行中およびステージ選択（フルオート以外）のスコアは記録されません。
+              </div>
+            </div>
+
+            <div className="flex justify-end border-t border-white/12 px-6 py-4">
+              <button
+                type="button"
+                data-gp-item="scoreboard-close"
+                data-gp-kind="action"
+                data-gp-default="true"
+                onClick={() => setShowScoreboardModal(false)}
+                className="bg-amber-400 px-8 py-2 font-display text-sm font-bold tracking-wider text-slate-950 transition-colors hover:bg-amber-300 whitespace-nowrap"
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
+        </main>
+      )}
+
       {/* Stage Selection Modal */}
       {hud.phase === 'title' && showStageModal && (
         <main className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/75 px-4 py-5">
-          <div className="flex max-h-[92vh] w-full max-w-2xl flex-col border border-white/20 bg-slate-950/95 text-slate-100">
+          <div
+            data-gp-scope="stage"
+            className="flex max-h-[92vh] w-full max-w-2xl flex-col border border-white/20 bg-slate-950/95 text-slate-100"
+          >
             <div className="flex items-start justify-between gap-4 border-b border-white/12 px-6 py-4">
               <div>
                 <h2 className="font-display text-2xl font-bold tracking-wider text-white">
@@ -889,6 +1164,8 @@ export default function App() {
               </div>
               <button
                 type="button"
+                data-gp-item="stage-x"
+                data-gp-kind="action"
                 onClick={() => setShowStageModal(false)}
                 aria-label="閉じる"
                 className="flex h-8 w-8 shrink-0 items-center justify-center border border-white/20 bg-slate-900 text-slate-300 transition-colors hover:border-white/50 hover:text-white"
@@ -912,7 +1189,7 @@ export default function App() {
               </div>
 
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {STAGE_POOL_ORDER.map((key) => {
+                {STAGE_POOL_ORDER.map((key, idx) => {
                   const checked = hud.stageSelection[key];
                   const hint =
                     key === 'dusk'
@@ -927,6 +1204,9 @@ export default function App() {
                   return (
                     <label
                       key={key}
+                      data-gp-item={`stage-${key}`}
+                      data-gp-kind="toggle"
+                      data-gp-default={idx === 0 ? 'true' : undefined}
                       className={`flex cursor-pointer items-center justify-between gap-3 border px-4 py-3 transition-colors ${
                         checked
                           ? 'border-amber-400/70 bg-amber-500/12 text-white'
@@ -964,6 +1244,8 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  data-gp-item="stage-all-on"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.setAllStageSelection(true)}
                   className="border border-white/25 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300 whitespace-nowrap"
                 >
@@ -971,6 +1253,8 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  data-gp-item="stage-all-off"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.setAllStageSelection(false)}
                   className="border border-white/25 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/55 hover:text-white whitespace-nowrap"
                 >
@@ -979,6 +1263,8 @@ export default function App() {
               </div>
               <button
                 type="button"
+                data-gp-item="stage-close"
+                data-gp-kind="action"
                 onClick={() => setShowStageModal(false)}
                 className="bg-amber-400 px-7 py-2 font-display text-sm font-bold tracking-wider text-slate-950 transition-colors hover:bg-amber-300 whitespace-nowrap"
               >
@@ -992,7 +1278,10 @@ export default function App() {
       {/* Custom Difficulty Settings Modal (14 tunable parameters) */}
       {hud.phase === 'title' && showSettingsModal && (
         <main className="fixed inset-0 z-40 flex items-center justify-center px-4 py-5">
-          <div className="flex max-h-[92vh] w-full max-w-4xl flex-col border border-white/20 bg-slate-950/90 text-slate-100">
+          <div
+            data-gp-scope="settings"
+            className="flex max-h-[92vh] w-full max-w-4xl flex-col border border-white/20 bg-slate-950/90 text-slate-100"
+          >
             {/* Header */}
             <div className="flex items-center justify-between gap-4 border-b border-white/12 px-6 py-4">
               <div>
@@ -1019,6 +1308,8 @@ export default function App() {
                   <button
                     key={preset}
                     type="button"
+                    data-gp-item={`preset-${preset}`}
+                    data-gp-kind="action"
                     onClick={() => engineRef.current?.applyPresetToCustom(preset)}
                     className="border border-white/20 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300 whitespace-nowrap"
                   >
@@ -1027,6 +1318,8 @@ export default function App() {
                 ))}
                 <button
                   type="button"
+                  data-gp-item="settings-x"
+                  data-gp-kind="action"
                   onClick={() => setShowSettingsModal(false)}
                   aria-label="閉じる"
                   className="ml-1 flex h-8 w-8 items-center justify-center border border-white/20 bg-slate-900 text-slate-300 transition-colors hover:border-white/50 hover:text-white"
@@ -1039,7 +1332,7 @@ export default function App() {
             {/* Sliders Grid */}
             <div className="overflow-y-auto px-6 py-5">
               <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-                {SETTING_GROUPS.map((group) => (
+                {SETTING_GROUPS.map((group, gIdx) => (
                   <section
                     key={group.title}
                     className={`border border-white/10 bg-slate-900/55 p-4 ${
@@ -1054,10 +1347,16 @@ export default function App() {
                         group.items.length >= 4 ? 'sm:grid-cols-2' : ''
                       }`}
                     >
-                      {group.items.map((item) => {
+                      {group.items.map((item, iIdx) => {
                         const value = hud.customSettings[item.key];
                         return (
-                          <div key={item.key}>
+                          <div
+                            key={item.key}
+                            data-gp-item={`slider-${item.key}`}
+                            data-gp-kind="range"
+                            data-gp-default={gIdx === 0 && iIdx === 0 ? 'true' : undefined}
+                            className="px-1.5 py-1"
+                          >
                             <div className="mb-1 flex items-baseline justify-between text-xs">
                               <label htmlFor={`slider-${item.key}`} className="font-medium text-slate-200">
                                 {item.label}
@@ -1101,6 +1400,8 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  data-gp-item="settings-reset"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.applyPresetToCustom('normal')}
                   className="flex items-center gap-1.5 border border-white/20 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-white/45 hover:text-white whitespace-nowrap"
                 >
@@ -1109,6 +1410,8 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  data-gp-item="settings-stage"
+                  data-gp-kind="action"
                   onClick={() => {
                     setShowSettingsModal(false);
                     setShowStageModal(true);
@@ -1118,17 +1421,36 @@ export default function App() {
                   <CloudSun className="h-3.5 w-3.5" />
                   ステージ選択（{hud.stageFullAuto ? 'フルオート' : `${selectedStageCount}種`}）
                 </button>
-                <div className="flex items-center gap-1 border border-white/15 bg-slate-900/80 px-2 py-1">
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.setTimeAttackConfig(!hud.timeAttackEnabled)}
-                    className={`flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                      hud.timeAttackEnabled ? 'text-violet-300' : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <Clock className="h-3 w-3" />
-                    TA {hud.timeAttackEnabled ? 'ON' : 'OFF'}
-                  </button>
+                <button
+                  type="button"
+                  data-gp-item="settings-scoreboard"
+                  data-gp-kind="action"
+                  onClick={() => {
+                    setShowSettingsModal(false);
+                    setShowScoreboardModal(true);
+                  }}
+                  className="flex items-center gap-1.5 border border-amber-300/45 bg-slate-900 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-300 hover:text-white whitespace-nowrap"
+                >
+                  <Trophy className="h-3.5 w-3.5" />
+                  スコアボード
+                </button>
+                <button
+                  type="button"
+                  data-gp-item="settings-ta-toggle"
+                  data-gp-kind="toggle"
+                  onClick={() => engineRef.current?.setTimeAttackConfig(!hud.timeAttackEnabled)}
+                  className={`flex items-center gap-1 border border-white/15 bg-slate-900/80 px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap ${
+                    hud.timeAttackEnabled ? 'text-violet-300' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Clock className="h-3 w-3" />
+                  TA {hud.timeAttackEnabled ? 'ON' : 'OFF'}
+                </button>
+                <div
+                  data-gp-item="settings-ta-minutes"
+                  data-gp-kind="stepper"
+                  className="flex items-center gap-1 border border-white/15 bg-slate-900/80 px-2 py-1"
+                >
                   <button
                     type="button"
                     disabled={hud.timeAttackMinutes <= 1}
@@ -1155,6 +1477,8 @@ export default function App() {
               <div className="flex items-center gap-3">
                 <button
                   type="button"
+                  data-gp-item="settings-back"
+                  data-gp-kind="action"
                   onClick={() => setShowSettingsModal(false)}
                   className="border border-white/25 bg-transparent px-5 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:border-white/50 hover:text-white whitespace-nowrap"
                 >
@@ -1162,6 +1486,8 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  data-gp-item="settings-start"
+                  data-gp-kind="action"
                   onClick={() => {
                     setShowSettingsModal(false);
                     engineRef.current?.startGame('custom');
@@ -1559,7 +1885,10 @@ export default function App() {
       {/* Pause Overlay */}
       {hud.phase === 'paused' && !showGamepadModal && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 px-6">
-          <div className="w-full max-w-sm border border-white/20 bg-slate-950/90 p-7 text-center">
+          <div
+            data-gp-scope="pause"
+            className="w-full max-w-sm border border-white/20 bg-slate-950/90 p-7 text-center"
+          >
             <h2 className="font-display text-3xl font-bold tracking-widest text-white">PAUSED</h2>
             <p className="mt-2 text-sm text-slate-300">
               {hud.testMode ? 'テスト飛行を一時停止しています（当たり判定なし）' : 'ゲームを一時停止しています'}
@@ -1569,6 +1898,8 @@ export default function App() {
               <div className="inline-flex border border-white/20 bg-slate-900/80 p-0.5">
                 <button
                   type="button"
+                  data-gp-item="pause-ctrl-keyboard"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.setControlMode('keyboard')}
                   className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     hud.controlMode === 'keyboard' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'
@@ -1579,6 +1910,8 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  data-gp-item="pause-ctrl-gamepad"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.setControlMode('gamepad')}
                   className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     hud.controlMode === 'gamepad' ? 'bg-sky-400 text-slate-950' : 'text-slate-300 hover:text-white'
@@ -1591,6 +1924,8 @@ export default function App() {
               {hud.controlMode === 'gamepad' && (
                 <button
                   type="button"
+                  data-gp-item="pause-gp-modal"
+                  data-gp-kind="action"
                   onClick={() => setShowGamepadModal(true)}
                   className="mx-auto mt-3 flex items-center justify-center gap-1.5 border border-sky-400/50 bg-sky-950/65 px-4 py-1.5 text-xs font-medium text-sky-200 transition-colors hover:border-sky-300 hover:text-white"
                 >
@@ -1603,6 +1938,9 @@ export default function App() {
             <div className="mt-5 flex flex-col gap-3">
               <button
                 type="button"
+                data-gp-item="pause-resume"
+                data-gp-kind="action"
+                data-gp-default="true"
                 onClick={() => engineRef.current?.togglePause()}
                 className="flex items-center justify-center gap-2 bg-amber-400 px-6 py-2.5 font-display text-base font-bold text-slate-950 transition-colors hover:bg-amber-300"
               >
@@ -1612,6 +1950,8 @@ export default function App() {
               {!hud.testMode && hud.controlMode === 'gamepad' && (
                 <button
                   type="button"
+                  data-gp-item="pause-test"
+                  data-gp-kind="action"
                   onClick={() => engineRef.current?.startTestMode()}
                   className="flex items-center justify-center gap-2 border border-emerald-400/50 bg-emerald-950/60 px-6 py-2.5 text-sm font-medium text-emerald-200 transition-colors hover:border-emerald-300 hover:text-white"
                 >
@@ -1621,6 +1961,8 @@ export default function App() {
               )}
               <button
                 type="button"
+                data-gp-item="pause-restart"
+                data-gp-kind="action"
                 onClick={() => {
                   if (hud.testMode) {
                     engineRef.current?.startTestMode();
@@ -1635,6 +1977,8 @@ export default function App() {
               </button>
               <button
                 type="button"
+                data-gp-item="pause-title"
+                data-gp-kind="action"
                 onClick={() => engineRef.current?.returnToTitle()}
                 className="border border-white/15 bg-transparent px-6 py-2.5 text-sm text-slate-300 transition-colors hover:border-white/40 hover:text-white"
               >
@@ -1648,7 +1992,10 @@ export default function App() {
       {/* Game Over / Time Up Overlay */}
       {hud.phase === 'gameover' && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/72 px-4">
-          <div className="w-full max-w-lg border border-white/20 bg-slate-950/94 p-7 text-center">
+          <div
+            data-gp-scope="gameover"
+            className="w-full max-w-lg border border-white/20 bg-slate-950/94 p-7 text-center"
+          >
             {hud.gameOverReason === 'timeup' ? (
               <>
                 <div className="text-xs font-medium tracking-[0.2em] text-violet-300">
@@ -1698,6 +2045,87 @@ export default function App() {
               </div>
             </div>
 
+            {/* Play Mode High Score Comparison */}
+            <div className="mt-4 border border-white/15 bg-slate-900/75 px-4 py-3 text-left">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-200">
+                  {activeScoreSlotKey
+                    ? `${SCORE_TABLE_SLOTS.find((s) => s.key === activeScoreSlotKey)?.label ?? ''} 最高点との比較`
+                    : 'スコア比較'}
+                </span>
+                {hud.scoreRecordEligible ? (
+                  compareBase === null ? (
+                    <span className="font-bold text-amber-300">初回記録！</span>
+                  ) : compareDiff !== null && compareDiff > 0 ? (
+                    <span className="font-mono font-bold tabular-nums text-emerald-300">
+                      自己ベスト更新！ (+{compareDiff.toLocaleString()})
+                    </span>
+                  ) : compareDiff === 0 ? (
+                    <span className="font-mono font-bold tabular-nums text-sky-300">
+                      自己ベスト同点 (±0)
+                    </span>
+                  ) : (
+                    <span className="font-mono font-bold tabular-nums text-slate-300">
+                      最高点との差: {compareDiff?.toLocaleString()}
+                    </span>
+                  )
+                ) : currentSlotBest !== null && compareDiff !== null ? (
+                  <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-300">
+                    参考比較: {compareDiff >= 0 ? `+${compareDiff.toLocaleString()}` : compareDiff.toLocaleString()}
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-400">
+                    記録条件外（{ineligibleReason ?? '条件外'}）
+                  </span>
+                )}
+              </div>
+
+              {(hud.scoreRecordEligible || currentSlotBest !== null) && (
+                <div className="mt-2.5 space-y-2 text-[11px]">
+                  <div>
+                    <div className="mb-0.5 flex justify-between font-mono tabular-nums">
+                      <span className="text-slate-300">今回</span>
+                      <span className="font-bold text-white">{hud.score.toLocaleString()}</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden bg-slate-800">
+                      <div
+                        className={`h-full transition-[width] duration-300 ${
+                          hud.scoreRecordEligible && (compareBase === null || hud.score > compareBase)
+                            ? 'bg-emerald-400'
+                            : 'bg-sky-400'
+                        }`}
+                        style={{ width: `${Math.max(2, Math.min(100, (hud.score / compareMaxBar) * 100))}%` }}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="mb-0.5 flex justify-between font-mono tabular-nums">
+                      <span className="text-slate-400">
+                        {hud.scoreRecordEligible ? 'プレイ前の最高点' : '現在の最高点（参考）'}
+                      </span>
+                      <span className="font-bold text-amber-300">
+                        {compareBase !== null ? compareBase.toLocaleString() : '未記録'}
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden bg-slate-800">
+                      <div
+                        className="h-full bg-amber-400 transition-[width] duration-300"
+                        style={{
+                          width: `${compareBase !== null && compareBase > 0 ? Math.max(2, Math.min(100, (compareBase / compareMaxBar) * 100)) : 0}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {!hud.scoreRecordEligible && currentSlotBest !== null && (
+                <div className="mt-1.5 text-[10px] text-slate-400">
+                  ※記録条件外（{ineligibleReason ?? '条件外'}）のため最高点は更新されません
+                </div>
+              )}
+            </div>
+
             {/* 5-Slot High Score Table */}
             <div className="mt-4">
               <div className="mb-2 flex items-center justify-center gap-1.5 text-[11px] font-semibold tracking-wider text-amber-300">
@@ -1732,6 +2160,9 @@ export default function App() {
             <div className="mt-5 flex flex-col gap-3 sm:flex-row">
               <button
                 type="button"
+                data-gp-item="gameover-retry"
+                data-gp-kind="action"
+                data-gp-default="true"
                 onClick={() => engineRef.current?.startGame(hud.difficulty)}
                 className="flex flex-1 items-center justify-center gap-2 bg-amber-400 px-6 py-3 font-display text-base font-bold text-slate-950 transition-colors hover:bg-amber-300 whitespace-nowrap"
               >
@@ -1740,12 +2171,29 @@ export default function App() {
               </button>
               <button
                 type="button"
+                data-gp-item="gameover-title"
+                data-gp-kind="action"
                 onClick={() => engineRef.current?.returnToTitle()}
                 className="flex-1 border border-white/25 bg-slate-900 px-6 py-3 text-sm font-medium text-white transition-colors hover:border-white/50 whitespace-nowrap"
               >
                 タイトル・設定へ
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Slim Gamepad Menu Legend when a gamepad is connected on menus/modals */}
+      {hud.gamepadConnected && gpMenuScope !== null && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-2.5 z-50 flex justify-center px-4">
+          <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 border border-amber-400/45 bg-slate-950/90 px-4 py-1 text-[11px] text-amber-100">
+            <span className="flex items-center gap-1 font-semibold text-amber-300">
+              <Gamepad2 className="h-3.5 w-3.5" />
+              パッド操作中
+            </span>
+            <span>Lスティック / 十字：項目選択</span>
+            <span>A：ON / 増(+) / 決定</span>
+            <span>B：OFF / 減(-) / 戻る</span>
           </div>
         </div>
       )}

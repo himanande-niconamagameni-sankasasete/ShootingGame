@@ -50,3 +50,13 @@ body,
 .bomb-flash {
   animation: screen-flash 0.55s ease-out forwards;
 }
+
+/* High-visibility focus indicator for gamepad stick menu navigation */
+[data-gp-focused="true"] {
+  outline: 2px solid #fcd34d !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.24) !important;
+  position: relative;
+  z-index: 2;
+}
+
