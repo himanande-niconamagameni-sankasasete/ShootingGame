@@ -259,7 +259,7 @@ export default function App() {
   const [leaderboardEntries, setLeaderboardEntries] = useState<Partial<Record<LeaderboardMode, LeaderboardEntry[]>>>({});
   const [leaderboardSource, setLeaderboardSource] = useState<'loading' | 'api' | 'partial' | 'local'>('loading');
   const [refreshingScores, setRefreshingScores] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'api' | 'local'>('idle');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'not_in_top_5' | 'not_saved' | 'local'>('idle');
   const [playerName, setPlayerName] = useState<string>(() => readPlayerName());
   const playerNameRef = useRef(playerName);
   const mountedRef = useRef(true);
@@ -290,11 +290,26 @@ export default function App() {
           mode,
           score,
           playerName: playerNameRef.current,
-        }).then(async (saveRes) => {
-          if (!mountedRef.current) return;
-          setSaveStatus(saveRes.source);
-          await refreshLeaderboard();
-        });
+        })
+          .then(async (result) => {
+            if (!mountedRef.current) return;
+            if (result.ok && result.saved) {
+              setSaveStatus('saved');
+              await refreshLeaderboard();
+            } else if (result.ok && result.reason === 'not_in_top_5') {
+              setSaveStatus('not_in_top_5');
+            } else if (result.ok) {
+              setSaveStatus('not_saved');
+            } else {
+              setSaveStatus('local');
+              await refreshLeaderboard();
+            }
+          })
+          .catch(async () => {
+            if (!mountedRef.current) return;
+            setSaveStatus('local');
+            await refreshLeaderboard();
+          });
       },
     });
     engineRef.current = engine;
@@ -2265,23 +2280,29 @@ export default function App() {
 
             {/* 5-Slot High Score Table */}
             <div className="mt-4">
-              <div className="mb-2 flex items-center justify-center gap-1.5 text-[11px] font-semibold tracking-wider text-amber-300">
+              <div className="mb-2 flex flex-wrap items-center justify-center gap-1.5 text-[11px] font-semibold tracking-wider text-amber-300">
                 <Trophy className="h-3.5 w-3.5" />
                 <span>最高スコア表（フルオート・通常 / TAは3分 / CUSTOMはHARD合計超）</span>
                 {hud.scoreRecordEligible && hud.score > 0 && saveStatus !== 'idle' && (
                   <span
                     className={`border px-1.5 py-0.5 text-[9px] font-bold ${
-                      saveStatus === 'api'
+                      saveStatus === 'saved'
                         ? 'border-emerald-400/55 bg-emerald-500/15 text-emerald-200'
                         : saveStatus === 'saving'
                         ? 'border-sky-400/50 bg-sky-500/15 text-sky-200'
+                        : saveStatus === 'not_in_top_5' || saveStatus === 'not_saved'
+                        ? 'border-amber-400/50 bg-amber-500/12 text-amber-200'
                         : 'border-slate-500/60 bg-slate-800 text-slate-300'
                     }`}
                   >
-                    {saveStatus === 'api'
-                      ? 'API保存済み'
+                    {saveStatus === 'saved'
+                      ? 'ランキングに登録されました'
                       : saveStatus === 'saving'
                       ? 'API送信中'
+                      : saveStatus === 'not_in_top_5'
+                      ? '圏外（上位5位外）のためランキング未更新'
+                      : saveStatus === 'not_saved'
+                      ? 'ランキング未更新'
                       : 'オフライン保存'}
                   </span>
                 )}

@@ -23,10 +23,15 @@ export interface SaveScoreParams {
   playerName?: string;
 }
 
-export interface SaveScoreResult {
+export interface SubmitScoreResult {
   ok: boolean;
-  source: LeaderboardSource;
+  saved: boolean;
+  reason?: 'not_in_top_5' | string;
+  id?: string;
+  source?: LeaderboardSource;
 }
+
+export type SaveScoreResult = SubmitScoreResult;
 
 export interface AllModeScoresResult {
   highScores: HighScoreTable;
@@ -283,12 +288,12 @@ export async function fetchAllModeScores(limit = 10): Promise<AllModeScoresResul
   return { highScores, entriesByMode, source };
 }
 
-export async function saveScore({ mode, score, playerName }: SaveScoreParams): Promise<SaveScoreResult> {
+export async function saveScore({ mode, score, playerName }: SaveScoreParams): Promise<SubmitScoreResult> {
   const normalizedScore = Math.max(0, Math.round(score));
   const cleanName = sanitizePlayerName(playerName);
 
   if (normalizedScore <= 0) {
-    return { ok: false, source: 'local' };
+    return { ok: false, saved: false, reason: 'invalid_score', source: 'local' };
   }
 
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
@@ -308,19 +313,50 @@ export async function saveScore({ mode, score, playerName }: SaveScoreParams): P
         }),
         signal: controller.signal,
       });
+
       const contentType = res.headers.get('content-type') ?? '';
-      // Ensure we did not receive an SPA HTML fallback page
-      if (res.ok && !contentType.includes('text/html')) {
-        updateLocalFallbackScore(mode, normalizedScore);
-        return { ok: true, source: 'api' };
+      if (!contentType.includes('application/json')) {
+        throw new Error('Unexpected non-JSON response from /api/scores');
       }
+
+      const data = (await res.json()) as {
+        ok?: boolean;
+        saved?: boolean;
+        reason?: 'not_in_top_5' | string;
+        id?: string;
+        error?: string;
+      };
+
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || 'Failed to submit score');
+      }
+
+      const saved = typeof data.saved === 'boolean' ? data.saved : Boolean(data.id);
+      if (saved) {
+        updateLocalFallbackScore(mode, normalizedScore);
+      }
+
+      return {
+        ok: true,
+        saved,
+        reason: data.reason,
+        id: data.id,
+        source: 'api',
+      };
     } catch {
-      // Fall back to Cookie / localStorage below
+      // Network error / offline / server error -> fall back to Cookie / localStorage below
     } finally {
       clear();
     }
   }
 
   updateLocalFallbackScore(mode, normalizedScore);
-  return { ok: false, source: 'local' };
+  return {
+    ok: false,
+    saved: false,
+    reason: typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'network_error',
+    source: 'local',
+  };
 }
+
+export const submitScore = saveScore;
