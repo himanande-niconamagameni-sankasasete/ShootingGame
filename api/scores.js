@@ -32,6 +32,11 @@ function resolveCollection(rawGameId) {
   return collectionName ? { gameId, collectionName } : null;
 }
 
+function normalizeMode(rawMode) {
+  if (typeof rawMode !== 'string') return '';
+  return rawMode.trim().toUpperCase().slice(0, 32);
+}
+
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
 
@@ -44,13 +49,18 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'Invalid or unsupported gameId' });
       }
 
+      const mode = normalizeMode(req.query?.mode);
       const limitParam = Number(req.query?.limit ?? 10);
       const limit = Number.isFinite(limitParam)
         ? Math.min(Math.max(Math.trunc(limitParam), 1), 50)
         : 10;
 
-      const snapshot = await db
-        .collection(resolved.collectionName)
+      let query = db.collection(resolved.collectionName);
+      if (mode) {
+        query = query.where('mode', '==', mode);
+      }
+
+      const snapshot = await query
         .orderBy('score', 'desc')
         .limit(limit)
         .get();
@@ -60,16 +70,25 @@ export default async function handler(req, res) {
         return {
           id: doc.id,
           name: data.name ?? 'Anonymous',
+          mode: data.mode ?? null,
           score: Number(data.score ?? 0),
           createdAt: data.createdAt?.toDate?.()?.toISOString() ?? null,
         };
       });
 
-      return res.status(200).json({ gameId: resolved.gameId, scores });
+      return res.status(200).json({
+        gameId: resolved.gameId,
+        mode: mode || null,
+        scores,
+      });
     }
 
     if (req.method === 'POST') {
-      const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
+      const body =
+        typeof req.body === 'string'
+          ? JSON.parse(req.body || '{}')
+          : req.body || {};
+
       const resolved = resolveCollection(body.gameId);
       if (!resolved) {
         return res.status(400).json({ error: 'Invalid or unsupported gameId' });
@@ -82,9 +101,11 @@ export default async function handler(req, res) {
 
       const rawName = typeof body.name === 'string' ? body.name.trim() : '';
       const name = rawName ? rawName.slice(0, 20) : 'Anonymous';
+      const mode = normalizeMode(body.mode) || 'DEFAULT';
 
       const docRef = await db.collection(resolved.collectionName).add({
         gameId: resolved.gameId,
+        mode,
         name,
         score: Math.trunc(score),
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -94,6 +115,7 @@ export default async function handler(req, res) {
         ok: true,
         id: docRef.id,
         gameId: resolved.gameId,
+        mode,
       });
     }
 
