@@ -1,7 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
-import { Check, Clock, CloudSun, Gamepad2, Keyboard, Minus, Pause, Play, Plus, Radio, RotateCcw, Settings2, Shield, ShieldCheck, SlidersHorizontal, Trophy, Volume2, VolumeX, X, Zap } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, Clock, CloudSun, Gamepad2, Keyboard, Minus, Pause, Play, Plus, Radio, RefreshCw, RotateCcw, Settings2, Shield, ShieldCheck, SlidersHorizontal, Trophy, Volume2, VolumeX, X, Zap } from 'lucide-react';
 import { XeviousEngine } from './game/engine';
 import { GamepadMenuScope, useGamepadMenu } from './hooks/useGamepadMenu';
+import {
+  fetchAllModeScores,
+  LeaderboardEntry,
+  LeaderboardMode,
+  readPlayerName,
+  saveScore,
+  writePlayerName,
+} from './services/leaderboard';
 import {
   CustomDifficultySettings,
   DEFAULT_GAMEPAD_CONFIG,
@@ -248,19 +256,67 @@ export default function App() {
   const [showScoreboardModal, setShowScoreboardModal] = useState(false);
   const [rebindingAction, setRebindingAction] = useState<GamepadAction | null>(null);
   const rebindWaitReleaseRef = useRef(false);
+  const [leaderboardEntries, setLeaderboardEntries] = useState<Partial<Record<LeaderboardMode, LeaderboardEntry[]>>>({});
+  const [leaderboardSource, setLeaderboardSource] = useState<'loading' | 'api' | 'partial' | 'local'>('loading');
+  const [refreshingScores, setRefreshingScores] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'api' | 'local'>('idle');
+  const [playerName, setPlayerName] = useState<string>(() => readPlayerName());
+  const playerNameRef = useRef(playerName);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    playerNameRef.current = playerName;
+  }, [playerName]);
+
+  const refreshLeaderboard = useCallback(async () => {
+    setRefreshingScores(true);
+    const result = await fetchAllModeScores(10);
+    if (!mountedRef.current) return;
+    setLeaderboardEntries(result.entriesByMode);
+    setLeaderboardSource(result.source);
+    engineRef.current?.applyRemoteHighScores(result.highScores);
+    setRefreshingScores(false);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
     if (!mountRef.current) return;
     const engine = new XeviousEngine(mountRef.current, {
       onHudUpdate: (snapshot) => setHud(snapshot),
       onWebglError: (msg) => setWebglError(msg),
+      onScoreRecord: ({ mode, score }) => {
+        setSaveStatus('saving');
+        void saveScore({
+          mode,
+          score,
+          playerName: playerNameRef.current,
+        }).then(async (saveRes) => {
+          if (!mountedRef.current) return;
+          setSaveStatus(saveRes.source);
+          await refreshLeaderboard();
+        });
+      },
     });
     engineRef.current = engine;
+    void refreshLeaderboard();
     return () => {
+      mountedRef.current = false;
       engine.dispose();
       engineRef.current = null;
     };
-  }, []);
+  }, [refreshLeaderboard]);
+
+  useEffect(() => {
+    if (showScoreboardModal) {
+      void refreshLeaderboard();
+    }
+  }, [showScoreboardModal, refreshLeaderboard]);
+
+  useEffect(() => {
+    if (hud.phase === 'playing') {
+      setSaveStatus('idle');
+    }
+  }, [hud.phase]);
 
   useEffect(() => {
     engineRef.current?.setGamepadSettingsOpen(showGamepadModal);
@@ -992,7 +1048,24 @@ export default function App() {
             <div className="mt-3.5 border-t border-white/10 pt-3">
               <div className="mb-2 flex items-center justify-center gap-1.5 text-[11px] font-semibold tracking-wider text-amber-300">
                 <Trophy className="h-3.5 w-3.5" />
-                最高スコア表（フルオート・通常プレイ / TAは3分 / CUSTOMはHARD合計超）
+                <span>最高スコア表（フルオート・通常プレイ / TAは3分 / CUSTOMはHARD合計超）</span>
+                <span
+                  className={`border px-1.5 py-0.5 text-[9px] font-bold tracking-wider ${
+                    leaderboardSource === 'api' || leaderboardSource === 'partial'
+                      ? 'border-emerald-400/55 bg-emerald-500/15 text-emerald-200'
+                      : leaderboardSource === 'loading'
+                      ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
+                      : 'border-slate-500/55 bg-slate-800/80 text-slate-300'
+                  }`}
+                >
+                  {leaderboardSource === 'api'
+                    ? 'API'
+                    : leaderboardSource === 'partial'
+                    ? 'API一部'
+                    : leaderboardSource === 'loading'
+                    ? '読込中'
+                    : 'LOCAL'}
+                </span>
               </div>
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
                 {SCORE_TABLE_SLOTS.map((slot) => {
@@ -1058,31 +1131,82 @@ export default function App() {
             className="flex max-h-[92vh] w-full max-w-2xl flex-col border border-white/20 bg-slate-950/95 text-slate-100"
           >
             <div className="flex items-start justify-between gap-4 border-b border-white/12 px-6 py-4">
-              <div>
-                <h2 className="flex items-center gap-2 font-display text-2xl font-bold tracking-wider text-white">
-                  <Trophy className="h-5 w-5 text-amber-300" />
-                  スコアボード（各モード最高得点）
-                </h2>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="flex items-center gap-2 font-display text-2xl font-bold tracking-wider text-white">
+                    <Trophy className="h-5 w-5 text-amber-300" />
+                    スコアボード（各モード最高得点）
+                  </h2>
+                  <span
+                    className={`border px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                      leaderboardSource === 'api'
+                        ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                        : leaderboardSource === 'partial'
+                        ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                        : leaderboardSource === 'loading'
+                        ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                        : 'border-slate-500/60 bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {leaderboardSource === 'api'
+                      ? 'API同期済み'
+                      : leaderboardSource === 'partial'
+                      ? '一部API同期'
+                      : leaderboardSource === 'loading'
+                      ? '読込中...'
+                      : 'オフライン保存'}
+                  </span>
+                </div>
                 <p className="mt-1 text-xs text-slate-300">
-                  Cookie（クッキー）に自動保存され、次回プレイ時に読み込まれます
+                  同一オリジンの <span className="font-mono text-sky-300">/api/scores</span> を優先して読み込み・保存します
                 </p>
               </div>
-              <button
-                type="button"
-                data-gp-item="scoreboard-x"
-                data-gp-kind="action"
-                onClick={() => setShowScoreboardModal(false)}
-                aria-label="閉じる"
-                className="flex h-8 w-8 shrink-0 items-center justify-center border border-white/20 bg-slate-900 text-slate-300 transition-colors hover:border-white/50 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  data-gp-item="scoreboard-refresh"
+                  data-gp-kind="action"
+                  disabled={refreshingScores}
+                  onClick={() => void refreshLeaderboard()}
+                  className="flex h-8 items-center gap-1.5 border border-white/20 bg-slate-900 px-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400 hover:text-white disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingScores ? 'animate-spin' : ''}`} />
+                  更新
+                </button>
+                <button
+                  type="button"
+                  data-gp-item="scoreboard-x"
+                  data-gp-kind="action"
+                  onClick={() => setShowScoreboardModal(false)}
+                  aria-label="閉じる"
+                  className="flex h-8 w-8 items-center justify-center border border-white/20 bg-slate-900 text-slate-300 transition-colors hover:border-white/50 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
-            <div className="overflow-y-auto px-6 py-5">
+            <div className="overflow-y-auto px-6 py-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border border-white/10 bg-slate-900/60 px-3.5 py-2">
+                <label htmlFor="lb-player-name" className="text-xs font-medium text-slate-300">
+                  記録時のプレイヤー名
+                </label>
+                <input
+                  id="lb-player-name"
+                  type="text"
+                  maxLength={20}
+                  value={playerName}
+                  onChange={(e) => setPlayerName(e.target.value)}
+                  onBlur={() => setPlayerName(writePlayerName(playerName))}
+                  placeholder="PLAYER"
+                  className="w-44 border border-white/20 bg-slate-950 px-2.5 py-1 text-xs font-medium text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                />
+              </div>
+
               <div className="space-y-3">
                 {SCORE_TABLE_SLOTS.map((slot) => {
                   const val = hud.highScores[slot.key];
+                  const entries = leaderboardEntries[slot.key] ?? [];
                   const isCurrent = activeScoreSlotKey === slot.key;
                   const pct = val !== null && val > 0 ? Math.max(4, Math.min(100, (val / maxRecordedScore) * 100)) : 0;
                   return (
@@ -1120,13 +1244,26 @@ export default function App() {
                           style={{ width: `${pct}%` }}
                         />
                       </div>
+                      {entries.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 border-t border-white/10 pt-2 text-[11px] text-slate-300">
+                          {entries.slice(0, 5).map((entry, idx) => (
+                            <span key={entry.id ?? `${slot.key}-${idx}`} className="font-mono tabular-nums whitespace-nowrap">
+                              <span className={idx === 0 ? 'font-bold text-amber-300' : 'text-slate-400'}>
+                                #{idx + 1}
+                              </span>{' '}
+                              <span className="font-sans text-slate-200">{entry.playerName}</span>{' '}
+                              <span className="font-semibold text-white">{entry.score.toLocaleString()}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
 
               <div className="mt-4 border border-white/10 bg-slate-900/55 px-4 py-2.5 text-[11px] leading-relaxed text-slate-300">
-                ※各モードの最高得点はブラウザの <span className="font-semibold text-white">Cookie</span> に保存（ローカルストレージにもバックアップ）され、次回起動時に自動反映されます。テスト飛行中およびステージ選択（フルオート以外）のスコアは記録されません。
+                ※通常時は <span className="font-mono font-semibold text-white">/api/scores</span> の結果を優先表示・保存します。通信エラー時やオフライン時のみ Cookie / localStorage をフォールバックとして使用します。テスト飛行中およびステージ選択（フルオート以外）のスコアは記録されません。
               </div>
             </div>
 
@@ -2130,7 +2267,24 @@ export default function App() {
             <div className="mt-4">
               <div className="mb-2 flex items-center justify-center gap-1.5 text-[11px] font-semibold tracking-wider text-amber-300">
                 <Trophy className="h-3.5 w-3.5" />
-                最高スコア表（フルオート・通常 / TAは3分 / CUSTOMはHARD合計超）
+                <span>最高スコア表（フルオート・通常 / TAは3分 / CUSTOMはHARD合計超）</span>
+                {hud.scoreRecordEligible && hud.score > 0 && saveStatus !== 'idle' && (
+                  <span
+                    className={`border px-1.5 py-0.5 text-[9px] font-bold ${
+                      saveStatus === 'api'
+                        ? 'border-emerald-400/55 bg-emerald-500/15 text-emerald-200'
+                        : saveStatus === 'saving'
+                        ? 'border-sky-400/50 bg-sky-500/15 text-sky-200'
+                        : 'border-slate-500/60 bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {saveStatus === 'api'
+                      ? 'API保存済み'
+                      : saveStatus === 'saving'
+                      ? 'API送信中'
+                      : 'オフライン保存'}
+                  </span>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
                 {SCORE_TABLE_SLOTS.map((slot) => {

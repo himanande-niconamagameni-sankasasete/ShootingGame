@@ -16,6 +16,7 @@ import {
   PlayerRig,
 } from './models';
 import { createProceduralTextures, ProceduralTextures } from './textures';
+import { readLocalHighScoreTable } from '../services/leaderboard';
 import {
   computeCustomScoreMultiplier,
   ControlMode,
@@ -52,39 +53,12 @@ import {
   WeatherId,
 } from './types';
 
-const HIGH_SCORE_TABLE_KEY = 'aethelios_high_scores_v3';
-const HIGH_SCORE_COOKIE_NAME = 'aethelios_high_scores_v3';
 const CUSTOM_SETTINGS_KEY = 'aethelios_custom_settings_v1';
 const CONTROL_MODE_KEY = 'aethelios_control_mode_v1';
 const GAMEPAD_CONFIG_KEY = 'aethelios_gamepad_config_v1';
 const STAGE_SELECTION_KEY = 'aethelios_stage_selection_v1';
 const TIME_ATTACK_KEY = 'aethelios_time_attack_v1';
 const RAPID_FIRE_KEY = 'aethelios_rapid_fire_v1';
-
-function readCookie(name: string): string | null {
-  try {
-    const prefix = `${name}=`;
-    const parts = document.cookie.split(';');
-    for (const raw of parts) {
-      const trimmed = raw.trim();
-      if (trimmed.startsWith(prefix)) {
-        return decodeURIComponent(trimmed.slice(prefix.length));
-      }
-    }
-  } catch {
-    // ignore cookie restrictions
-  }
-  return null;
-}
-
-function writeCookie(name: string, value: string, maxAgeDays = 365): void {
-  try {
-    const maxAge = maxAgeDays * 24 * 60 * 60;
-    document.cookie = `${name}=${encodeURIComponent(value)}; max-age=${maxAge}; path=/; SameSite=Lax`;
-  } catch {
-    // ignore cookie restrictions
-  }
-}
 const NON_GAMEPAD_PATTERN =
   /tartarus|orbweaver|azeron|keypad|keyboard|mouse|tablet|wacom|pedal|wheel|steering|flight|throttle|hotas|macro|stream\s*deck|loupedeck|spacemouse|3dconnexion|vjoy|virtual|g13|nostromo|belkin/i;
 
@@ -414,23 +388,10 @@ export class XeviousEngine {
     this.container = container;
     this.callbacks = callbacks;
 
+    // Seed high scores from Cookie / localStorage fallback until /api/scores responds
+    this.highScores = readLocalHighScoreTable();
+
     try {
-      const cookieTable = readCookie(HIGH_SCORE_COOKIE_NAME);
-      const savedTable = cookieTable ?? window.localStorage.getItem(HIGH_SCORE_TABLE_KEY);
-      if (savedTable) {
-        const p = JSON.parse(savedTable) as Partial<HighScoreTable>;
-        const cleanNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
-        this.highScores = {
-          easy: cleanNum(p.easy),
-          normal: cleanNum(p.normal),
-          hard: cleanNum(p.hard),
-          custom: cleanNum(p.custom),
-          timeattack3m: cleanNum(p.timeattack3m),
-        };
-        if (!cookieTable) {
-          writeCookie(HIGH_SCORE_COOKIE_NAME, JSON.stringify(this.highScores), 365);
-        }
-      }
       const savedCustom = window.localStorage.getItem(CUSTOM_SETTINGS_KEY);
       if (savedCustom) {
         const parsed = JSON.parse(savedCustom) as Partial<CustomDifficultySettings>;
@@ -1418,6 +1379,27 @@ export class XeviousEngine {
     }
   }
 
+  public applyRemoteHighScores(table: HighScoreTable): void {
+    this.highScores = {
+      easy: table.easy,
+      normal: table.normal,
+      hard: table.hard,
+      custom: table.custom,
+      timeattack3m: table.timeattack3m,
+    };
+    if (this.phase !== 'playing') {
+      this.highScore = this.getActiveModeHighScore();
+    } else {
+      const modeBest = this.getActiveModeHighScore();
+      if (this.isScoreRecordEligible()) {
+        this.highScore = Math.max(modeBest, this.score);
+      } else {
+        this.highScore = modeBest;
+      }
+    }
+    this.emitHud(true);
+  }
+
   private getActiveModeHighScore(): number {
     if (this.timeAttackEnabled) {
       return this.timeAttackMinutes === 3 ? (this.highScores.timeattack3m ?? 0) : 0;
@@ -2275,7 +2257,7 @@ export class XeviousEngine {
         this.phase = 'gameover';
         this.sound.stopBgm();
         this.sound.playBonusChime();
-        this.recordScoreToTable();
+        this.finalizeScoreRecord();
         this.emitHud(true);
         return;
       }
@@ -3560,7 +3542,7 @@ export class XeviousEngine {
       this.gameOverReason = 'lives';
       this.phase = 'gameover';
       this.sound.stopBgm();
-      this.recordScoreToTable();
+      this.finalizeScoreRecord();
     } else {
       this.respawnTimer = 1.45;
     }
@@ -3572,8 +3554,8 @@ export class XeviousEngine {
     const totalMul = this.activeScoreMultiplier * this.stageScoreMultiplier;
     const pts = Math.max(1, Math.round(basePoints * totalMul));
     this.score += pts;
-    if (!this.testMode) {
-      this.recordScoreToTable();
+    if (!this.testMode && this.isScoreRecordEligible() && this.score > this.highScore) {
+      this.highScore = this.score;
     }
     this.pushPopup(`+${pts.toLocaleString()}`, wx, wy, wz, tone);
 
@@ -3737,41 +3719,20 @@ export class XeviousEngine {
     return true;
   }
 
-  private recordScoreToTable(): void {
+  private finalizeScoreRecord(): void {
     if (!this.isScoreRecordEligible()) {
       return;
     }
 
-    let changed = false;
-    if (this.timeAttackEnabled) {
-      const prev = this.highScores.timeattack3m;
-      if (prev === null || this.score > prev) {
-        this.highScores.timeattack3m = this.score;
-        changed = true;
-      }
-      this.highScore = this.highScores.timeattack3m ?? this.score;
-    } else {
-      const key = this.difficultyId;
-      const prev = this.highScores[key];
-      if (prev === null || this.score > prev) {
-        this.highScores[key] = this.score;
-        changed = true;
-      }
-      this.highScore = this.highScores[key] ?? this.score;
+    const mode: keyof HighScoreTable = this.timeAttackEnabled ? 'timeattack3m' : this.difficultyId;
+    const prev = this.highScores[mode];
+    if (prev === null || this.score > prev) {
+      this.highScores[mode] = this.score;
     }
+    this.highScore = this.highScores[mode] ?? this.score;
 
-    if (changed) {
-      this.saveHighScore();
-    }
-  }
-
-  private saveHighScore(): void {
-    const serialized = JSON.stringify(this.highScores);
-    writeCookie(HIGH_SCORE_COOKIE_NAME, serialized, 365);
-    try {
-      window.localStorage.setItem(HIGH_SCORE_TABLE_KEY, serialized);
-    } catch {
-      // ignore storage errors
+    if (this.score > 0) {
+      this.callbacks.onScoreRecord?.({ mode, score: this.score });
     }
   }
 

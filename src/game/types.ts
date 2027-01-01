@@ -474,4 +474,5 @@ export interface GameHudSnapshot {
 export interface EngineCallbacks {
   onHudUpdate: (snapshot: GameHudSnapshot) => void;
   onWebglError?: (message: string) => void;
+  onScoreRecord?: (record: { mode: keyof HighScoreTable; score: number }) => void;
 }
