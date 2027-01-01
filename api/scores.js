@@ -5,6 +5,8 @@ const ALLOWED_GAME_COLLECTIONS = {
   shisensho: 'scores_shisensho',
 };
 
+const KEEP_TOP_N = 5;
+
 function getDb() {
   if (!admin.apps.length) {
     const projectId = process.env.FIREBASE_PROJECT_ID;
@@ -37,6 +39,24 @@ function normalizeMode(rawMode) {
   return rawMode.trim().toUpperCase().slice(0, 32);
 }
 
+async function trimModeScores(db, collectionName, mode, keepTopN = KEEP_TOP_N) {
+  const snapshot = await db
+    .collection(collectionName)
+    .where('mode', '==', mode)
+    .orderBy('score', 'desc')
+    .limit(keepTopN + 50)
+    .get();
+
+  if (snapshot.size <= keepTopN) return;
+
+  const docsToDelete = snapshot.docs.slice(keepTopN);
+  const batch = db.batch();
+  for (const doc of docsToDelete) {
+    batch.delete(doc.ref);
+  }
+  await batch.commit();
+}
+
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
 
@@ -50,10 +70,10 @@ export default async function handler(req, res) {
       }
 
       const mode = normalizeMode(req.query?.mode);
-      const limitParam = Number(req.query?.limit ?? 10);
+      const limitParam = Number(req.query?.limit ?? KEEP_TOP_N);
       const limit = Number.isFinite(limitParam)
         ? Math.min(Math.max(Math.trunc(limitParam), 1), 50)
-        : 10;
+        : KEEP_TOP_N;
 
       let query = db.collection(resolved.collectionName);
       if (mode) {
@@ -94,25 +114,51 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'Invalid or unsupported gameId' });
       }
 
-      const score = Number(body.score);
-      if (!Number.isFinite(score) || score < 0 || score > 999999999) {
+      const rawScore = Number(body.score);
+      if (!Number.isFinite(rawScore) || rawScore < 0 || rawScore > 999999999) {
         return res.status(400).json({ error: 'Invalid score' });
       }
 
+      const score = Math.trunc(rawScore);
       const rawName = typeof body.name === 'string' ? body.name.trim() : '';
       const name = rawName ? rawName.slice(0, 20) : 'Anonymous';
       const mode = normalizeMode(body.mode) || 'DEFAULT';
+
+      // 現在のモード別上位5件を確認し、5位未満なら書き込みをスキップ
+      const topSnapshot = await db
+        .collection(resolved.collectionName)
+        .where('mode', '==', mode)
+        .orderBy('score', 'desc')
+        .limit(KEEP_TOP_N)
+        .get();
+
+      if (topSnapshot.size >= KEEP_TOP_N) {
+        const fifthScore = Number(topSnapshot.docs[KEEP_TOP_N - 1].data().score ?? 0);
+        if (score <= fifthScore) {
+          return res.status(200).json({
+            ok: true,
+            saved: false,
+            reason: 'not_in_top_5',
+            gameId: resolved.gameId,
+            mode,
+          });
+        }
+      }
 
       const docRef = await db.collection(resolved.collectionName).add({
         gameId: resolved.gameId,
         mode,
         name,
-        score: Math.trunc(score),
+        score,
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
 
+      // 6位以降が残っていれば削除して上位5件に揃える
+      await trimModeScores(db, resolved.collectionName, mode, KEEP_TOP_N);
+
       return res.status(201).json({
         ok: true,
+        saved: true,
         id: docRef.id,
         gameId: resolved.gameId,
         mode,
