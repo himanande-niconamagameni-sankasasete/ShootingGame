@@ -39,6 +39,13 @@ function normalizeMode(rawMode) {
   return rawMode.trim().toUpperCase().slice(0, 32);
 }
 
+function normalizePlayerName(rawName) {
+  if (typeof rawName !== 'string') return 'Anonymous';
+  // 制御文字・改行を除去し、前後空白を削って最大20文字に制限
+  const cleaned = rawName.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  return cleaned ? cleaned.slice(0, 20) : 'Anonymous';
+}
+
 async function trimModeScores(db, collectionName, mode, keepTopN = KEEP_TOP_N) {
   const snapshot = await db
     .collection(collectionName)
@@ -89,7 +96,7 @@ export default async function handler(req, res) {
         const data = doc.data();
         return {
           id: doc.id,
-          name: data.name ?? 'Anonymous',
+          name: normalizePlayerName(data.name),
           mode: data.mode ?? null,
           score: Number(data.score ?? 0),
           createdAt: data.createdAt?.toDate?.()?.toISOString() ?? null,
@@ -120,11 +127,10 @@ export default async function handler(req, res) {
       }
 
       const score = Math.trunc(rawScore);
-      const rawName = typeof body.name === 'string' ? body.name.trim() : '';
-      const name = rawName ? rawName.slice(0, 20) : 'Anonymous';
+      const name = normalizePlayerName(body.name);
       const mode = normalizeMode(body.mode) || 'DEFAULT';
 
-      // 現在のモード別上位5件を確認し、5位未満なら書き込みをスキップ
+      // 現在のモード別上位5件を確認し、5位以下・同点なら書き込みをスキップ
       const topSnapshot = await db
         .collection(resolved.collectionName)
         .where('mode', '==', mode)
@@ -141,6 +147,7 @@ export default async function handler(req, res) {
             reason: 'not_in_top_5',
             gameId: resolved.gameId,
             mode,
+            name,
           });
         }
       }
@@ -162,6 +169,7 @@ export default async function handler(req, res) {
         id: docRef.id,
         gameId: resolved.gameId,
         mode,
+        name,
       });
     }
 
